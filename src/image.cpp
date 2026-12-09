@@ -1,18 +1,12 @@
 #include "typed_ai/image.hpp"
 
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/hash.hpp"
 
 namespace duckdb {
 namespace typed_ai {
 
 namespace {
-
-// Jev's limits for one image: https://docs.typesafe.ai/images.md#limits
-constexpr idx_t MIN_SIDE = 280;
-constexpr idx_t MAX_SIDE = 1568;
-constexpr idx_t MAX_FILE_BYTES = 16 << 20;
-// A request is at most 32 MB, and a photo grows by a third when sent as text; leave room for the rest.
-constexpr idx_t MAX_REQUEST_PHOTO_BYTES = 23 << 20;
 
 idx_t Big16(const uint8_t *p) {
 	return idx_t(p[0]) << 8 | p[1];
@@ -72,26 +66,6 @@ Image Image::Of(const Value &value) {
 	return image;
 }
 
-string Image::Problem(idx_t file_bytes) const {
-	if (format != "png" && format != "jpg") {
-		return StringUtil::Format("this photo is %s; only PNG and JPEG photos work. Convert it first",
-		                          StringUtil::Upper(format));
-	}
-	if (width == 0 || height == 0) {
-		return "this photo's size could not be read; the file may be damaged. Save it again as PNG or JPEG";
-	}
-	if (file_bytes > MAX_FILE_BYTES) {
-		return StringUtil::Format("this photo's file is %d MB; the most is 16 MB. Save it smaller first",
-		                          file_bytes >> 20);
-	}
-	if (width < MIN_SIDE || height < MIN_SIDE || width > MAX_SIDE || height > MAX_SIDE) {
-		return StringUtil::Format("this photo is %d x %d pixels; each side must be %d to %d. Resize it first, e.g. "
-		                          "magick mogrify -resize '1568x1568>' *.jpg",
-		                          width, height, MIN_SIDE, MAX_SIDE);
-	}
-	return "";
-}
-
 bool Photo::Of(const Value &value, Photo &photo) {
 	photo.image = Image::Of(value);
 	if (!photo.image.IsPhoto()) {
@@ -108,6 +82,15 @@ bool Photo::Of(const Value &value, Photo &photo) {
 	return true;
 }
 
+string Base64Of(const Photo &photo) {
+	auto &bytes = *photo.bytes;
+	return Blob::ToBase64(string_t(bytes.data(), uint32_t(bytes.size())));
+}
+
+string MimeTypeOf(const Photo &photo) {
+	return "image/" + (photo.image.format == "jpg" ? string("jpeg") : photo.image.format);
+}
+
 void AddPhoto(vector<Photo> &photos, const Photo &photo) {
 	for (auto &existing : photos) {
 		if (existing.ref == photo.ref) {
@@ -115,25 +98,6 @@ void AddPhoto(vector<Photo> &photos, const Photo &photo) {
 		}
 	}
 	photos.push_back(photo);
-}
-
-string PhotosProblem(const vector<Photo> &row, const vector<Photo> &options) {
-	idx_t total = 0;
-	for (auto list : {&row, &options}) {
-		for (auto &photo : *list) {
-			auto why = photo.image.Problem(photo.bytes->size());
-			if (!why.empty()) {
-				return why;
-			}
-			total += photo.bytes->size();
-		}
-	}
-	if (total > MAX_REQUEST_PHOTO_BYTES) {
-		return StringUtil::Format("this row's photos add up to %.1f MB; one request takes at most 23 MB. Use fewer "
-		                          "or smaller photos",
-		                          double(total) / (1 << 20));
-	}
-	return "";
 }
 
 } // namespace typed_ai

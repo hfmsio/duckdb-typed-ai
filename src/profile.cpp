@@ -95,6 +95,11 @@ unique_ptr<BaseSecret> CreateSecret(ClientContext &, CreateSecretInput &input) {
 
 } // namespace
 
+const vector<string> &Provider::Names() {
+	static const vector<string> names {"jev", "gemini", "openai_decisions", "openai"};
+	return names;
+}
+
 unique_ptr<Provider> Provider::Create(const string &name) {
 	if (name == "jev") {
 		return CreateJevProvider();
@@ -102,7 +107,14 @@ unique_ptr<Provider> Provider::Create(const string &name) {
 	if (name == "openai") {
 		return CreateOpenAIProvider();
 	}
-	throw InvalidInputException("typed_ai: unknown provider '%s'; use 'jev' or 'openai'", name);
+	if (name == "openai_decisions") {
+		return CreateOpenAIDecisionsProvider();
+	}
+	if (name == "gemini") {
+		return CreateGeminiProvider();
+	}
+	throw InvalidInputException("typed_ai: unknown provider '%s'; use one of: %s", name,
+	                            StringUtil::Join(Names(), ", "));
 }
 
 Profile ResolveProfile(ClientContext &context, const string &name, unique_ptr<Provider> &provider) {
@@ -166,10 +178,10 @@ void RegisterSecretType(ExtensionLoader &loader) {
 	type.extension = "typed_ai";
 	loader.RegisterSecretType(type);
 
-	for (auto provider : {"jev", "openai"}) {
+	for (auto &provider : Provider::Names()) {
 		CreateSecretFunction function;
 		function.secret_type = SECRET_TYPE;
-		function.provider = provider;
+		function.provider = Id(provider);
 		function.function = CreateSecret;
 		function.named_parameters["model"] = LogicalType::VARCHAR;
 		function.named_parameters["url"] = LogicalType::VARCHAR;

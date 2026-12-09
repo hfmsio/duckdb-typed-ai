@@ -63,7 +63,7 @@ int64_t LabelIndex(string token, const vector<string> &labels, Kind kind) {
 class OpenAIProvider : public Provider {
 public:
 	Capabilities Caps() const override {
-		return {1, 26, 10, false, 60, false};
+		return {1, 26, 10, false, 60, false, false, false, "none"};
 	}
 	Price DefaultPrice() const override {
 		return Price();
@@ -73,6 +73,10 @@ public:
 	}
 	string DefaultModel() const override {
 		return "";
+	}
+
+	bool RowRejected(int status, const string &body) const override {
+		return status == 413 || (status == 400 && StringUtil::Contains(body, "context_length_exceeded"));
 	}
 
 	HttpCall Build(const Profile &profile, const vector<Item> &items) const override {

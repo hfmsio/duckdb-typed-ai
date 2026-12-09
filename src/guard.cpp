@@ -399,7 +399,7 @@ double EstimateUsd(const QueryState &qs, const vector<Item> &items, double scale
 		usage.input_tokens += chars / 4 + 1;
 		for (auto list : {&item.photos, &item.question->photos}) {
 			for (auto &photo : *list) {
-				usage.input_tokens += photo.image.Tokens();
+				usage.input_tokens += qs.provider->PhotoTokens(photo.image);
 			}
 		}
 		usage.output_tokens += 2;

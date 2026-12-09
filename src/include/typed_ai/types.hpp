@@ -51,6 +51,7 @@ struct Answer {
 	double left = 0, top = 0, right = 0, bottom = 0;
 	string model;
 	bool calibrated = false;
+	const char *confidence_means = "none";
 	string error;
 
 	string ToJson(const Question &question) const;
@@ -86,8 +87,15 @@ struct Capabilities {
 	bool calibrated;
 	//! Fixed input tokens each request adds on top of the rows, for the cost estimate.
 	idx_t overhead_tokens_per_request;
-	//! Reads photos (PNG and JPEG BLOBs).
-	bool images;
+	//! Takes photos as a row's input.
+	bool photo_input;
+	//! Takes pictures as typed_pick options.
+	bool picture_options;
+	//! Answers typed_box.
+	bool box;
+	//! What the provider's "confidence" number means: "spread" (how bunched the odds are), "chance_correct",
+	//! "unknown" (not documented), or "none". They are not comparable.
+	const char *confidence_means;
 };
 
 //! Everything needed to talk to one provider. Built from a DuckDB secret.

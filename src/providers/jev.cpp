@@ -3,12 +3,41 @@
 #include "typed_ai/json.hpp"
 #include "typed_ai/provider.hpp"
 
-#include "duckdb/common/types/blob.hpp"
-
 namespace duckdb {
 namespace typed_ai {
 
 namespace {
+
+// Jev's limits for one image: https://docs.typesafe.ai/images.md#limits
+constexpr idx_t MIN_SIDE = 280;
+constexpr idx_t MAX_SIDE = 1568;
+constexpr idx_t MB = idx_t(1024) * 1024;
+constexpr idx_t MAX_FILE_BYTES = 16 * MB;
+// A request is at most 32 MB, and a photo grows by a third when sent as text; leave room for the rest.
+constexpr idx_t MAX_REQUEST_PHOTO_BYTES = 23 * MB;
+
+//! Jev refuses, never resizes, so the message says how to fix the file.
+string JevPhotoProblem(const Photo &photo) {
+	auto &image = photo.image;
+	auto file_bytes = photo.bytes->size();
+	if (image.format != "png" && image.format != "jpg") {
+		return StringUtil::Format("this photo is %s; only PNG and JPEG photos work. Convert it first",
+		                          StringUtil::Upper(image.format));
+	}
+	if (image.width == 0 || image.height == 0) {
+		return "this photo's size could not be read; the file may be damaged. Save it again as PNG or JPEG";
+	}
+	if (file_bytes > MAX_FILE_BYTES) {
+		return StringUtil::Format("this photo's file is %d MB; the most is 16 MB. Save it smaller first",
+		                          file_bytes / MB);
+	}
+	if (image.width < MIN_SIDE || image.height < MIN_SIDE || image.width > MAX_SIDE || image.height > MAX_SIDE) {
+		return StringUtil::Format("this photo is %d x %d pixels; each side must be %d to %d. Resize it first, e.g. "
+		                          "magick mogrify -resize '1568x1568>' *.jpg",
+		                          image.width, image.height, MIN_SIDE, MAX_SIDE);
+	}
+	return "";
+}
 
 //! A row that is itself JSON (a struct or whole row) goes in as structure, anything else as text. Photos in it
 //! appear by ref.
@@ -31,8 +60,7 @@ void AddAssets(JsonWriter &w, yyjson_mut_val *assets, const vector<Photo> &photo
 		auto asset = yyjson_mut_obj(w.doc);
 		yyjson_mut_obj_add_str(w.doc, asset, "type", "image");
 		yyjson_mut_obj_add(asset, w.Str("format"), w.Str(photo.image.format));
-		auto &bytes = *photo.bytes;
-		yyjson_mut_obj_add(asset, w.Str("data_base64"), w.Str(Blob::ToBase64(string_t(bytes.data(), bytes.size()))));
+		yyjson_mut_obj_add(asset, w.Str("data_base64"), w.Str(Base64Of(photo)));
 		yyjson_mut_obj_add(assets, w.Str(photo.ref), asset);
 	}
 }
@@ -80,7 +108,37 @@ vector<double> ReadProbabilities(yyjson_val *answer, const Question &q) {
 class JevProvider : public Provider {
 public:
 	Capabilities Caps() const override {
-		return {50, 255, 10, true, 300, true};
+		return {50, 255, 10, true, 300, true, true, true, "spread"};
+	}
+	string PhotoProblem(const Photo &photo) const override {
+		return JevPhotoProblem(photo);
+	}
+	string PhotosProblem(const vector<Photo> &row, const vector<Photo> &options) const override {
+		idx_t total = 0;
+		for (auto list : {&row, &options}) {
+			for (auto &photo : *list) {
+				auto why = JevPhotoProblem(photo);
+				if (!why.empty()) {
+					return why;
+				}
+				total += photo.bytes->size();
+			}
+		}
+		if (total > MAX_REQUEST_PHOTO_BYTES) {
+			return StringUtil::Format("this row's photos add up to %.1f MB; one request takes at most 23 MB. Use fewer "
+			                          "or smaller photos",
+			                          double(total) / double(MB));
+		}
+		return "";
+	}
+	//! About one input token per 380 pixels (measured October 2026); a little more here, to be safe.
+	idx_t PhotoTokens(const Image &image) const override {
+		return image.width * image.height / 350 + 1;
+	}
+	//! Replies seen from Jev, December 2026. Any other 400 (an unknown model, say) is a setup error.
+	bool RowRejected(int status, const string &body) const override {
+		return status == 413 || (status == 400 && (StringUtil::Contains(body, "max_tokens_exceeded") ||
+		                                           StringUtil::Contains(body, "Invalid image request")));
 	}
 	Price DefaultPrice() const override {
 		return Price(0.042, 0);
@@ -173,7 +231,7 @@ public:
 				answer.right = GetNumber(Field(box, "right"));
 				answer.bottom = GetNumber(Field(box, "bottom"));
 				bool whole = answer.left >= 0 && answer.top >= 0 && answer.right >= 0 && answer.bottom >= 0;
-				answer.value = whole ? MaxValue(answer.confidence, 0.0) : -1;
+				answer.value = whole ? 0 : -1; // confidence stays -1 when Jev gives none
 			} else if (q.kind == Kind::PICK) {
 				answer.choice = GetString(a, "choice");
 				answer.probabilities = ReadProbabilities(a, q);

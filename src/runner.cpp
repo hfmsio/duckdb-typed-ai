@@ -69,14 +69,16 @@ double Jitter() {
 }
 
 struct Sent {
-	Sent() : ok(false), setup_error(false) {
+	Sent() : ok(false), setup_error(false), row_error(false) {
 	}
 	Sent(bool ok, bool setup_error, string error, string body)
-	    : ok(ok), setup_error(setup_error), error(std::move(error)), body(std::move(body)) {
+	    : ok(ok), setup_error(setup_error), row_error(false), error(std::move(error)), body(std::move(body)) {
 	}
 	bool ok;
 	//! A failure no retry can fix (bad key, bad request): it stops the query in every mode.
 	bool setup_error;
+	//! The provider refused these rows themselves (too big, bad photo): only they fail, outside 'error' mode.
+	bool row_error;
 	string error;
 	string body;
 };
@@ -94,7 +96,12 @@ Sent SendWithRetries(ClientContext &context, QueryState &qs, DatabaseState &db, 
 		                ? StringUtil::Format("HTTP %d from %s: %s", r.status, call.url, r.body.substr(0, 300))
 		                : StringUtil::Format("could not reach %s: %s", call.url, r.transport_error);
 		if (!retryable) {
-			if (r.status == 401 || r.status == 403) {
+			if (!qs.provider->KeyRejected(r.status, r.body) && qs.provider->RowRejected(r.status, r.body)) {
+				Sent refused(false, false, what, "");
+				refused.row_error = true;
+				return refused;
+			}
+			if (qs.provider->KeyRejected(r.status, r.body)) {
 				what = StringUtil::Format("the API key was rejected (HTTP %d); check the secret for profile '%s'",
 				                          r.status, qs.profile.name);
 			}
@@ -185,7 +192,8 @@ public:
 	}
 
 private:
-	void SendOrSkip(const vector<idx_t> &batch) {
+	//! `resend`: these rows are already counted as sent; they go again, one by one.
+	void SendOrSkip(const vector<idx_t> &batch, bool resend = false) {
 		auto reason = WhyNotSend();
 		if (!reason.empty()) {
 			return Skip(batch, reason);
@@ -217,7 +225,9 @@ private:
 			if (!slot.held) {
 				return Skip(batch, "the query was cancelled"); // the claim releases the reservation and probe
 			}
-			qs.AddSent(batch.size());
+			if (!resend) {
+				qs.AddSent(batch.size());
+			}
 			sent = SendWithRetries(context, qs, db, call);
 		}
 		claim.Handled(); // from here each path settles and records itself
@@ -240,13 +250,25 @@ private:
 
 	void OnFailed(const vector<idx_t> &batch, double estimate, const Sent &sent) {
 		db.Settle(estimate, 0, Usage());
-		db.Record(profile.name, false, settings.fail_after, qs.query_id);
+		if (sent.row_error && batch.size() > 1) {
+			// One row may have spoiled the request: ask for each alone, so the good rows are still answered.
+			db.Record(profile.name, true, settings.fail_after, qs.query_id);
+			for (auto i : batch) {
+				SendOrSkip({i}, true);
+			}
+			return;
+		}
+		// A refused row means the service is up: it must not count towards stopping the query, or a few bad rows
+		// would keep every row after them from being sent, on this run and every rerun.
+		db.Record(profile.name, sent.row_error, settings.fail_after, qs.query_id);
 		db.SetLastError(sent.error);
 		if (sent.setup_error) {
 			SetFatal(sent.error);
 		} else {
 			db.Count(&Counters::failures);
-			if (mode == OnStop::ERROR) {
+			if (mode == OnStop::ERROR && sent.row_error) {
+				SetFatal("typed_ai: " + sent.error);
+			} else if (mode == OnStop::ERROR) {
 				qs.Stop(sent.error);
 			}
 		}
@@ -270,12 +292,20 @@ private:
 		db.LearnScale(profile.name, estimate / scale, actual);
 		db.Record(profile.name, true, settings.fail_after, qs.query_id);
 
-		auto calibrated = qs.provider->Caps().calibrated;
+		auto caps = qs.provider->Caps();
 		vector<CacheKey> paid;
 		for (idx_t j = 0; j < batch.size(); j++) {
 			auto i = batch[j];
-			got[j].calibrated = calibrated;
+			got[j].calibrated = caps.calibrated;
+			got[j].confidence_means = caps.confidence_means;
 			answers[i] = got[j];
+			if (!got[j].error.empty()) { // refused: paid for, but there is no answer to save
+				if (mode == OnStop::ERROR) {
+					SetFatal("typed_ai: " + got[j].error);
+				}
+				qs.AddSkipped(1);
+				continue;
+			}
 			db.Store(keys[i], got[j], qs.query_id, idx_t(settings.cache_mb) << 20);
 			paid.push_back(keys[i]);
 		}
@@ -336,7 +366,7 @@ vector<Answer> Run(ClientContext &context, QueryState &qs, OnStop mode, const ve
 		auto &item = items[i];
 		string why, fix;
 		if (item.HasPhotos()) {
-			why = PhotosProblem(item.photos, item.question->photos);
+			why = qs.provider->PhotosProblem(item.photos, item.question->photos);
 		}
 		if (why.empty() && int64_t(item.input.size()) > s.max_input_chars) {
 			why = StringUtil::Format("input of %d characters is over typed_max_input_chars (%d)", item.input.size(),

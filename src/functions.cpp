@@ -65,9 +65,8 @@ void ReadOptions(const Value &options, Question &q) {
 			yyjson_mut_obj_add(criteria, w.Str(name), yyjson_mut_null(w.doc));
 			continue;
 		}
-		auto why = Photo::Of(pair[1], photo) ? photo.image.Problem(photo.bytes->size()) : "it is not a photo";
-		if (!why.empty()) {
-			throw InvalidInputException("typed_ai: the picture for option '%s': %s", name, why);
+		if (!Photo::Of(pair[1], photo)) {
+			throw InvalidInputException("typed_ai: the picture for option '%s': it is not a photo", name);
 		}
 		AddPhoto(q.photos, photo);
 		yyjson_mut_obj_add(criteria, w.Str(name), w.Str(photo.ref));
@@ -75,17 +74,51 @@ void ReadOptions(const Value &options, Question &q) {
 	q.criteria_json = w.Write(criteria);
 }
 
-//! Why this row cannot go to this provider, or empty. Photos and typed_box need a provider that sees pictures.
+//! "<provider> cannot do this; these can", worked out from what each provider declares.
+string Cannot(const string &what, bool Capabilities::*feature, const Profile &profile) {
+	vector<string> able;
+	for (auto &name : Provider::Names()) {
+		if (Provider::Create(name)->Caps().*feature) {
+			able.push_back(name);
+		}
+	}
+	return StringUtil::Format("provider '%s' (profile '%s') cannot %s. Providers that can: %s. SET typed_profile to "
+	                          "a profile that uses one",
+	                          profile.provider, profile.name, what, StringUtil::Join(able, ", "));
+}
+
+//! A question this provider can never answer stops the query in every mode, before any call: skipping would
+//! return nothing but NULLs. Option pictures are the same for every row, so a bad one stops it too.
+void CheckProvider(const Question &q, const Provider &provider, const Profile &profile) {
+	auto caps = provider.Caps();
+	if (q.kind == Kind::BOX && !caps.box) {
+		throw InvalidInputException("typed_ai: %s", Cannot("run typed_box", &Capabilities::box, profile));
+	}
+	if (q.photos.empty()) {
+		return;
+	}
+	if (!caps.picture_options) {
+		throw InvalidInputException("typed_ai: %s",
+		                            Cannot("use pictures as options", &Capabilities::picture_options, profile));
+	}
+	JsonDoc criteria(q.criteria_json);
+	for (auto &option : q.options) {
+		auto ref = GetString(criteria.Root(), option.c_str());
+		for (auto &photo : q.photos) {
+			auto why = photo.ref == ref ? provider.PhotoProblem(photo) : "";
+			if (!why.empty()) {
+				throw InvalidInputException("typed_ai: the picture for option '%s': %s", option, why);
+			}
+		}
+	}
+}
+
+//! Why this one row cannot go to this provider, or empty.
 string Unsupported(const Question &q, const vector<Photo> &photos, const Capabilities &caps, const Profile &profile) {
 	if (q.kind == Kind::BOX && photos.empty()) {
 		return "typed_box needs a photo (a PNG or JPEG BLOB) as its first argument, e.g. content from read_blob";
 	}
-	if ((photos.empty() && q.photos.empty() && q.kind != Kind::BOX) || caps.images) {
-		return "";
-	}
-	return StringUtil::Format("%s works only with provider 'jev' for now; profile '%s' uses '%s'. Add a Jev "
-	                          "profile and SET typed_profile to its name",
-	                          q.kind == Kind::BOX ? "typed_box" : "sending photos", profile.name, profile.provider);
+	return photos.empty() || caps.photo_input ? "" : Cannot("read photos", &Capabilities::photo_input, profile);
 }
 
 //! typed_ask's question: {"v": 1, "type": "yes_no"|"pick"|"score", "question": "..", "options"|"levels": [..],
@@ -172,12 +205,14 @@ Value ResultValue(const TypedBindData &bind, const LogicalType &type, const Answ
 		value = answered ? Value(a.choice) : Value(LogicalType::VARCHAR);
 		break;
 	case Shape::BOX:
-		value = answered ? Value::STRUCT({{"left", Value::DOUBLE(a.left)},
-		                                  {"top", Value::DOUBLE(a.top)},
-		                                  {"right", Value::DOUBLE(a.right)},
-		                                  {"bottom", Value::DOUBLE(a.bottom)},
-		                                  {"confidence", Value::DOUBLE(a.value)}})
-		                 : Value(BoxType());
+		value = answered
+		            ? Value::STRUCT(
+		                  {{"left", Value::DOUBLE(a.left)},
+		                   {"top", Value::DOUBLE(a.top)},
+		                   {"right", Value::DOUBLE(a.right)},
+		                   {"bottom", Value::DOUBLE(a.bottom)},
+		                   {"confidence", a.confidence < 0 ? Value(LogicalType::DOUBLE) : Value::DOUBLE(a.confidence)}})
+		            : Value(BoxType());
 		break;
 	default:
 		value = answered ? Value::DOUBLE(a.value) : Value(LogicalType::DOUBLE);
@@ -229,6 +264,7 @@ void Execute(DataChunk &args, ExpressionState &state, Vector &result) {
 		} else {
 			questions[row] = QuestionAt(bind, args, row);
 			CheckQuestion(questions[row], caps, qs.profile.provider);
+			CheckProvider(questions[row], *qs.provider, qs.profile);
 		}
 		previous = row;
 		vector<Photo> photos;
@@ -310,7 +346,7 @@ void CheckConstants(ClientContext &context, Shape shape, vector<unique_ptr<Expre
 			q.kind = KindOf(shape);
 			q.text = "?";
 			ReadOptions(options, q);
-			CheckQuestion(q, {1, 255, 10, false, 0, false}, "");
+			CheckQuestion(q, {1, 255, 10, false, 0, false, false, false, "none"}, "");
 		}
 	}
 	if (shape == Shape::IS) {
@@ -351,6 +387,64 @@ ScalarFunction Make(const string &name, vector<LogicalType> arguments) {
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	function.SetFallible(); // it raises errors on purpose (limits, bad keys); DuckDB 2.0 requires saying so
 	return function;
+}
+
+// ---- typed_providers() ----
+
+struct ProvidersState : public GlobalTableFunctionState {
+	idx_t next = 0;
+};
+
+unique_ptr<FunctionData> ProvidersBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+                                       NameList &names) {
+	auto add = [&](const string &name, const LogicalType &type) {
+		names.push_back(Id(name));
+		types.push_back(type);
+	};
+	add("provider", LogicalType::VARCHAR);
+	add("default_model", LogicalType::VARCHAR);
+	add("photos", LogicalType::BOOLEAN);
+	add("picture_options", LogicalType::BOOLEAN);
+	add("box", LogicalType::BOOLEAN);
+	add("rows_per_request", LogicalType::BIGINT);
+	add("max_options", LogicalType::BIGINT);
+	add("max_levels", LogicalType::BIGINT);
+	add("vendor_says_calibrated", LogicalType::BOOLEAN);
+	add("confidence_means", LogicalType::VARCHAR);
+	add("usd_per_mtok_in", LogicalType::DOUBLE);
+	return make_uniq<TableFunctionData>();
+}
+
+unique_ptr<GlobalTableFunctionState> ProvidersInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<ProvidersState>();
+}
+
+//! Read from what each provider declares, the same facts the checks use.
+void ProvidersScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<ProvidersState>();
+	auto &names = Provider::Names();
+	idx_t count = 0;
+	for (; state.next < names.size() && count < STANDARD_VECTOR_SIZE; state.next++, count++) {
+		auto provider = Provider::Create(names[state.next]);
+		auto caps = provider->Caps();
+		auto model = provider->DefaultModel();
+		auto price = provider->DefaultPrice();
+		vector<Value> row {Value(names[state.next]),
+		                   model.empty() ? Value(LogicalType::VARCHAR) : Value(model),
+		                   Value::BOOLEAN(caps.photo_input),
+		                   Value::BOOLEAN(caps.picture_options),
+		                   Value::BOOLEAN(caps.box),
+		                   Value::BIGINT(int64_t(caps.max_rows_per_request)),
+		                   Value::BIGINT(int64_t(caps.max_options)),
+		                   Value::BIGINT(int64_t(caps.max_levels)),
+		                   Value::BOOLEAN(caps.calibrated),
+		                   Value(caps.confidence_means),
+		                   price.Known() ? Value::DOUBLE(price.in) : Value(LogicalType::DOUBLE)};
+		for (idx_t col = 0; col < row.size(); col++) {
+			output.SetValue(col, count, row[col]);
+		}
+	}
+	output.SetCardinality(count);
 }
 
 // ---- typed_usage() ----
@@ -469,7 +563,7 @@ void RegisterFunctions(ExtensionLoader &loader) {
 	pick_set.AddFunction(Make<Shape::PICK>("typed_pick", {LogicalType::ANY, LogicalType::VARCHAR,
 	                                                      LogicalType::MAP(LogicalType::VARCHAR, LogicalType::BLOB)}));
 	loader.RegisterFunction(Described<Scalar>(
-	    pick_set, "The option that fits best; options are names, or a MAP of name to picture (Jev only)",
+	    pick_set, "The option that fits best; options are names, or a MAP of name to picture (see typed_providers)",
 	    "typed_pick(item, 'which shelf?', ['food', 'tools', 'other'])"));
 	loader.RegisterFunction(
 	    Described<Scalar>(Make<Shape::SCORE>("typed_score", {LogicalType::ANY, LogicalType::VARCHAR, list}),
@@ -486,6 +580,9 @@ void RegisterFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(Described<CreateTableFunctionInfo>(
 	    TableFunction(Id("typed_usage"), {}, UsageScan, UsageBind, UsageInit),
 	    "What has been spent, the limit, and how many answers were reused", "FROM typed_usage()"));
+	loader.RegisterFunction(Described<CreateTableFunctionInfo>(
+	    TableFunction(Id("typed_providers"), {}, ProvidersScan, ProvidersBind, ProvidersInit),
+	    "What each AI provider can do, its limits and price", "FROM typed_providers()"));
 }
 
 } // namespace typed_ai

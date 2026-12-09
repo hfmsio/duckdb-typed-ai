@@ -1,39 +1,28 @@
 # typed_ai
 
-A DuckDB extension that asks a model typed questions about rows: yes/no, pick one, or a score. Answers are
-probabilities from the model's own odds, and spending is capped from the first query.
+Ask an AI simple questions about the rows of your table, in SQL. Get back true or false, one of your options, or a
+score, with how sure the model is. A DuckDB extension with a spending cap from the first query.
 
-New in 0.1.1: point it at a folder of photos and ask the same questions about each picture, compare a photo with
-its row's text, match photos against example pictures, or find where something is in a photo (Jev only, in
-preview). See [Photos](#photos). The community store serves 0.1.1 for DuckDB 2.0 and later; older DuckDB installs
-get 0.1.0, which has no photo support.
+| Decision model | `PROVIDER` | Photos | Find a thing in a photo | $ per million input tokens |
+| --- | --- | --- | --- | --- |
+| [TypeSafe Jev](https://docs.typesafe.ai) | `jev` | yes | yes | 0.042 |
+| [Google Decisions API](https://aistudio.google.com/docs/decisions-api) (Gemini) | `gemini` | yes | no | 0.10 |
+| [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) | `openai_decisions` | yes | no | 0.10 |
+| Any chat model that returns `logprobs`, such as a local Ollama | `openai` | no | no | yours |
 
-![A two minute tour with a lost-and-found desk: ask about a whole row, odds and options from a table, price a job first, then photos](docs/typed_ai_tour.gif)
+`gemini` and `openai_decisions` are new in 0.2.0. If `INSTALL typed_ai FROM community` gives you an older version,
+[build from source](#build-and-test). Photos need 0.1.1 or later, which the store serves for DuckDB 2.0 and later.
 
-The same tour as a sharper video: [docs/typed_ai_tour.mp4](docs/typed_ai_tour.mp4).
+Two minute tour, one set of SQL functions over Jev, Google, OpenAI and a local model:
 
-Two providers ship: [TypeSafe Jev](https://docs.typesafe.ai) and any OpenAI-compatible server that returns
-`logprobs`, such as OpenAI or a local Ollama.
-
-## Contents
-
-- [Quick start](#quick-start)
-- [Walkthrough for a first session](#walkthrough-for-a-first-session)
-- [Safety first](#safety-first)
-- [Functions](#functions)
-- [Photos](#photos)
-- [Cost controls](#cost-controls)
-- [When a job stops partway](#when-a-job-stops-partway)
-- [Profiles](#profiles)
-- [Other settings](#other-settings)
-- [Build and test](#build-and-test)
+https://github.com/user-attachments/assets/ffcb0592-afb1-40a4-b802-23b4eb51cd7f
 
 ## Quick start
 
 ```sql
 INSTALL typed_ai FROM community;
 LOAD typed_ai;
-CREATE SECRET jev (TYPE typed_ai, PROVIDER 'jev', API_KEY 'ts_...');
+CREATE SECRET jev (TYPE typed_ai, PROVIDER 'jev', API_KEY getenv('TYPESAFE_API_KEY'));
 
 CREATE TABLE found AS FROM (VALUES ('insulin pen', 'waiting room'), ('half-eaten sandwich', 'train to Leeds'))
   t(item, place);
@@ -41,12 +30,219 @@ CREATE TABLE found AS FROM (VALUES ('insulin pen', 'waiting room'), ('half-eaten
 SELECT item, typed_prob(item, 'the owner needs this back today') AS urgent FROM found;
 SELECT item, typed_pick(item, 'which shelf?', ['medical', 'throw away', 'general']) AS shelf FROM found;
 SELECT item FROM found f WHERE typed_is(f, 'it was left on a train');
-FROM typed_usage();
+FROM typed_usage();   -- what you spent
 ```
 
-With no secret, the built-in `jev` profile reads `TYPESAFE_API_KEY` from the environment.
+To ask another model, add its secret and switch. The queries stay the same.
+
+```sql
+CREATE SECRET google (TYPE typed_ai, PROVIDER 'gemini', API_KEY getenv('GEMINI_API_KEY'));
+CREATE SECRET openai (TYPE typed_ai, PROVIDER 'openai_decisions', API_KEY getenv('OPENAI_API_KEY'));
+CREATE SECRET local  (TYPE typed_ai, PROVIDER 'openai', MODEL 'gemma2:2b',
+  URL 'http://localhost:11434/v1/chat/completions', USD_PER_MTOK_IN 0, USD_PER_MTOK_OUT 0);
+SET typed_profile = 'google';   -- or 'openai', 'local', 'jev'
+```
+
+A model may decline to answer a row, and by default that stops the query. `SET typed_on_stop = 'null'` leaves such a row
+empty and carries on.
+
+## Functions
+
+| Function | Returns |
+| --- | --- |
+| `typed_is(input, statement [, threshold])` | `BOOLEAN`: probability of yes at or above the threshold (default 0.5) |
+| `typed_prob(input, statement)` | `DOUBLE`: probability of yes, 0 to 1 |
+| `typed_pick(input, question, options)` | `VARCHAR`: the option the model rates highest; options can come from a table, or be pictures |
+| `typed_score(input, question, levels)` | `DOUBLE`: probability-weighted level, 0 to n-1 |
+| `typed_box(photo, target)` | `STRUCT`: where the target is in the photo, and how sure (Jev only) |
+| `typed_ask(input, question_json)` | `JSON`: the full answer with probabilities, confidence, model and whether it is calibrated |
+| `typed_providers()` | one row per provider: what it can do, its limits and price |
+| `typed_usage()` | one row: spend, budget, requests, retries, cache, breaker, and the last query's counts |
+
+<details>
+<summary>Inputs, NULLs and <code>typed_ask</code></summary>
+
+`input` can be any value. Text is sent as it is; a struct or a whole row (`b` in `FROM bot_answers b`) is sent as
+JSON, so column names reach the model. A PNG or JPEG `BLOB` is sent as a picture (see [Photos](#photos)). Send only the columns the question needs: it costs less and reads better.
+
+A `NULL` argument gives a `NULL` answer and makes no call.
+
+`typed_ask` takes one question in typed_ai's own JSON, which every provider reads:
+
+```sql
+SELECT typed_ask(answer, '{"v": 1, "type": "pick", "question": "what kind of mistake is this?",
+                           "options": ["wrong fact", "wrong rule", "no mistake"],
+                           "criteria": {"wrong rule": "misstates what visitors may do"}}') FROM bot_answers;
+```
+
+`type` is `yes_no`, `pick` (with `options`) or `score` (with `levels`, lowest first). The result is `JSON`; without
+DuckDB's `json` extension loaded, cast it with `::VARCHAR` before comparing it as text.
+
+</details>
+
+## Photos
+
+With Jev (in preview), Google or OpenAI decisions, a `BLOB` holding a PNG or JPEG file is sent as a picture, so `read_blob` turns a folder of
+photos into rows. Every function takes a photo as its input:
+
+```sql
+CREATE TABLE found AS SELECT parse_filename(filename, true) AS item, content FROM read_blob('found/*.jpg');
+
+SELECT item, typed_pick(content, 'which shelf?', ['medical', 'electronics', 'valuables', 'animals',
+                                                  'food and rubbish', 'general']) AS shelf
+FROM found;
+-- hearing_aid      medical
+-- leather_wallet   valuables
+-- sandwich         food and rubbish
+```
+
+<details>
+<summary>Photo with text, pictures as options, finding things, size limits</summary>
+
+### Photo and text together
+
+A photo inside a struct or a whole row goes with the other columns, so a question can compare them:
+
+```sql
+SELECT item, note, typed_prob({photo: content, note: note}, 'the note correctly describes the photo') AS matches
+FROM found JOIN desk USING (item) ORDER BY matches DESC;
+-- teddy_bear       teddy bear in a red jumper               0.96
+-- leather_wallet   black leather wallet with cards inside   0.91
+-- wristwatch       silver digital watch                     0.01   (it is a gold watch)
+```
+
+### Options as pictures
+
+`typed_pick` also takes a `MAP` of option name to picture. Here each lost-item report is the owner's photo; an
+option with a `NULL` picture is judged by its name alone:
+
+```sql
+SELECT item, typed_pick(content, 'which lost-item report is the item in this photo?',
+         (SELECT map_concat(map(list(report), list(photo)), MAP {'no report matches': NULL::BLOB}) FROM reports))
+FROM found;
+-- found_glasses_blue   glasses_blue
+-- found_bottle_blue    bottle_blue
+-- sandwich             no report matches
+```
+
+Picking among several pictures is more reliable than asking yes or no about one: in our test, a blue bottle
+scored 0.61 for "the same item as this silver bottle" on its own, but was matched to the right report when all
+reports were options.
+
+### Where something is
+
+`typed_box(photo, target)` returns the smallest box around the target, with each edge as a fraction of the photo's
+width or height, and how sure Jev is:
+
+```sql
+SELECT item, typed_box(content, 'the winding crown') AS crown FROM found WHERE item = 'wristwatch';
+-- {'left': 0.1, 'top': 0.73, 'right': 0.22, 'bottom': 0.88, 'confidence': 0.89}
+```
+
+A box always comes back, even for something that is not there. Ask `typed_is(content, 'is there a winding crown?')`
+first when it might be missing.
+
+### Limits and cost
+
+- Each side must be 280 to 1568 pixels and each file at most 16 MB; one row's photos together, including option
+  pictures, at most 23 MB. Jev refuses other sizes, so typed_ai checks first and sends nothing for those rows. To
+  shrink a folder: `magick mogrify -resize '1568x1568>' *.jpg`.
+- A photo costs about one input token per 380 pixels: a 1024 x 768 photo is about $0.0001 with Jev. Option
+  pictures go with every row, so four of them make each row about five times the price. Dry runs, the budget and
+  the row cap count every photo.
+- A row with photos goes in its own request.
+- Jev calls this support a preview: its format, limits and accuracy can change between releases. In our test
+  (October 2026), 15 of 16 photos of lost items landed on the right shelf.
+- Google and OpenAI decisions take photos as input, but not pictures as options, and have no `typed_box`. The size
+  limits above are Jev's. The `openai` chat provider reads no photos. `FROM typed_providers()` lists who does what.
+  Asking for something a provider can never do stops the query; a photo row it cannot read follows
+  `typed_on_stop`.
+
+</details>
+
+## Safety first
+
+- Row contents leave the machine and go to the provider, unless the profile points at a local server.
+- Row text can try to steer the answer ("answer yes"). Rows are sent as data, apart from the question, which
+  lowers the risk without removing it. Do not use `typed_is` as a security gate.
+- `calibrated` in `typed_ask` is the vendor's own claim (Jev and Google make it); typed_ai has not tested it.
+- By default a query sends at most 1,000 rows and the extension spends at most $1. `SET typed_dry_run = true` prices a
+  query without calling anything.
+- A job that stops keeps the answers you paid for.
+
+<details>
+<summary>Cost settings</summary>
+
+| Setting | Default | Scope | Meaning |
+| --- | --- | --- | --- |
+| `typed_max_rows` | 1000 | database | most rows one query may send; cached rows are free |
+| `typed_budget_usd` | 1.00 | database | most dollars spent since the extension loaded |
+| `typed_max_input_chars` | 20000 | database | longer inputs are refused, never cut short |
+| `typed_dry_run` | false | session | price the query, call nothing, return `NULL` |
+
+- The limits are database-wide: a new connection or Python cursor does not get a fresh budget. An admin can
+  freeze them with `SET lock_configuration = true`.
+- Each request reserves its estimated cost before it is sent, and the provider's reported tokens replace the
+  estimate afterwards. A profile's first request goes alone, and estimates rise at once when a real bill runs over
+  them, so the budget is passed by at most the misestimate of the requests in flight.
+- A profile's price cannot go below a provider's built-in price, so a `$0` profile cannot switch the Jev budget
+  off.
+- Spend is never reset from SQL. To go past the budget, raise it.
+- Filter cheaply first: in `WHERE created > DATE '2026-09-01' AND typed_is(...)`, DuckDB runs the date check first.
+- A call whose arguments are all fixed values, such as `typed_prob('some text', 'q')`, is answered while DuckDB
+  plans the query, so `EXPLAIN` on it makes the call. Calls over table columns are not affected.
+- `LIMIT` after a `typed_` filter does not bound calls: `WHERE typed_is(...) LIMIT 10` can judge 2,048 rows,
+  because DuckDB works in blocks. Limit before judging instead:
+
+```sql
+FROM (SELECT * FROM bot_answers LIMIT 10) b WHERE typed_is(b, 'the answer is fully supported by the source');
+```
+
+</details>
+
+<a id="when-a-job-stops-partway"></a>
+
+<details>
+<summary>When a job stops partway</summary>
+
+A job stops when it hits the row cap or the budget, when the provider keeps failing, or on Ctrl-C.
+`typed_on_stop` picks what you see:
+
+| `typed_on_stop` | The query | An unanswered row |
+| --- | --- | --- |
+| `'error'` (default) | fails, saying how many rows were answered and what was spent | no rows come back |
+| `'null'` | finishes | `NULL` |
+| `'row'` | finishes | `{value: NULL, error: 'skipped: budget of $1.00 reached'}` |
+
+In `'row'` mode `typed_prob`, `typed_pick` and `typed_score` return `STRUCT(value, error)`; read
+`typed_prob(body, '...').value` and `.error`. `typed_is` stays `BOOLEAN` so it still works in `WHERE`, and
+`typed_ask` always carries an `error` field. The mode is fixed when a query is planned.
+
+- Paid answers are never lost. Every answer is saved in memory (`typed_cache_mb`, default 256, about 1.3 million
+  answers) the moment it arrives, so running the query again pays only for rows not yet answered. When memory runs
+  short, answers from finished queries go first and answers from stopped jobs go last.
+- A running query keeps all of its answers, even past `typed_cache_mb`: a 10 million row job holds about 2 GB. Use
+  the step pattern below for jobs that large.
+- Setup errors always stop the query, in every mode: no key, a rejected key, no price, a bad argument, or an
+  answer the extension cannot read.
+- Once a job stops, it makes no more calls; every remaining row gets the same reason.
+- After `typed_fail_after` failed requests in a row (default 3), calls stop for the rest of the query. The next
+  query tries a single request first.
+- Ctrl-C cancels the whole query. Answers that arrived before it are kept.
+- The cache lives as long as the process. For a job that must survive a crash, write results in steps:
+
+```sql
+INSERT INTO results SELECT id, typed_prob(b, 'the answer is fully supported by the source') FROM bot_answers b WHERE id BETWEEN 1 AND 100000;
+```
+
+</details>
 
 ## Walkthrough for a first session
+
+Audit a museum chatbot in eight short steps, with real outputs.
+
+<details>
+<summary>Open the walkthrough</summary>
 
 A museum runs a chatbot that answers visitors' questions from the exhibit texts. This session audits it: which
 answers the source does not support, how sure we can be, what each question is about, and whether a free local
@@ -275,174 +471,15 @@ SET typed_dry_run = false;
 If the price is fine, run it with `typed_dry_run` off. The budget (`typed_budget_usd`, default $1) still stops it
 if the estimate was low.
 
-## Safety first
-
-- Row contents leave the machine and go to the provider, unless the profile points at a local server.
-- Row text can try to steer the answer ("answer yes"). Rows are sent as data, apart from the question, which
-  lowers the risk without removing it. Do not use `typed_is` as a security gate.
-- A local model's odds are real probabilities, but only Jev's are calibrated. `typed_ask` reports which.
-
-## Functions
-
-| Function | Returns |
-| --- | --- |
-| `typed_is(input, statement [, threshold])` | `BOOLEAN`: probability of yes at or above the threshold (default 0.5) |
-| `typed_prob(input, statement)` | `DOUBLE`: probability of yes, 0 to 1 |
-| `typed_pick(input, question, options)` | `VARCHAR`: the option the model rates highest; options can come from a table, or be pictures |
-| `typed_score(input, question, levels)` | `DOUBLE`: probability-weighted level, 0 to n-1 |
-| `typed_box(photo, target)` | `STRUCT`: where the target is in the photo, and how sure (Jev only) |
-| `typed_ask(input, question_json)` | `JSON`: the full answer with probabilities, confidence, model and whether it is calibrated |
-| `typed_usage()` | one row: spend, budget, requests, retries, cache, breaker, and the last query's counts |
-
-`input` can be any value. Text is sent as it is; a struct or a whole row (`b` in `FROM bot_answers b`) is sent as
-JSON, so column names reach the model. A PNG or JPEG `BLOB` is sent as a picture (see [Photos](#photos)). Send only the columns the question needs: it costs less and reads better.
-
-A `NULL` argument gives a `NULL` answer and makes no call.
-
-`typed_ask` takes one question in typed_ai's own JSON, which every provider reads:
-
-```sql
-SELECT typed_ask(answer, '{"v": 1, "type": "pick", "question": "what kind of mistake is this?",
-                           "options": ["wrong fact", "wrong rule", "no mistake"],
-                           "criteria": {"wrong rule": "misstates what visitors may do"}}') FROM bot_answers;
-```
-
-`type` is `yes_no`, `pick` (with `options`) or `score` (with `levels`, lowest first). The result is `JSON`; without
-DuckDB's `json` extension loaded, cast it with `::VARCHAR` before comparing it as text.
-
-## Photos
-
-With Jev (in preview), a `BLOB` holding a PNG or JPEG file is sent as a picture, so `read_blob` turns a folder of
-photos into rows. Every function takes a photo as its input:
-
-```sql
-CREATE TABLE found AS SELECT parse_filename(filename, true) AS item, content FROM read_blob('found/*.jpg');
-
-SELECT item, typed_pick(content, 'which shelf?', ['medical', 'electronics', 'valuables', 'animals',
-                                                  'food and rubbish', 'general']) AS shelf
-FROM found;
--- hearing_aid      medical
--- leather_wallet   valuables
--- sandwich         food and rubbish
-```
-
-### Photo and text together
-
-A photo inside a struct or a whole row goes with the other columns, so a question can compare them:
-
-```sql
-SELECT item, note, typed_prob({photo: content, note: note}, 'the note correctly describes the photo') AS matches
-FROM found JOIN desk USING (item) ORDER BY matches DESC;
--- teddy_bear       teddy bear in a red jumper               0.96
--- leather_wallet   black leather wallet with cards inside   0.91
--- wristwatch       silver digital watch                     0.01   (it is a gold watch)
-```
-
-### Options as pictures
-
-`typed_pick` also takes a `MAP` of option name to picture. Here each lost-item report is the owner's photo; an
-option with a `NULL` picture is judged by its name alone:
-
-```sql
-SELECT item, typed_pick(content, 'which lost-item report is the item in this photo?',
-         (SELECT map_concat(map(list(report), list(photo)), MAP {'no report matches': NULL::BLOB}) FROM reports))
-FROM found;
--- found_glasses_blue   glasses_blue
--- found_bottle_blue    bottle_blue
--- sandwich             no report matches
-```
-
-Picking among several pictures is more reliable than asking yes or no about one: in our test, a blue bottle
-scored 0.61 for "the same item as this silver bottle" on its own, but was matched to the right report when all
-reports were options.
-
-### Where something is
-
-`typed_box(photo, target)` returns the smallest box around the target, with each edge as a fraction of the photo's
-width or height, and how sure Jev is:
-
-```sql
-SELECT item, typed_box(content, 'the winding crown') AS crown FROM found WHERE item = 'wristwatch';
--- {'left': 0.1, 'top': 0.73, 'right': 0.22, 'bottom': 0.88, 'confidence': 0.89}
-```
-
-A box always comes back, even for something that is not there. Ask `typed_is(content, 'is there a winding crown?')`
-first when it might be missing.
-
-### Limits and cost
-
-- Each side must be 280 to 1568 pixels and each file at most 16 MB; one row's photos together, including option
-  pictures, at most 23 MB. Jev refuses other sizes, so typed_ai checks first and sends nothing for those rows. To
-  shrink a folder: `magick mogrify -resize '1568x1568>' *.jpg`.
-- A photo costs about one input token per 380 pixels: a 1024 x 768 photo is about $0.0001 with Jev. Option
-  pictures go with every row, so four of them make each row about five times the price. Dry runs, the budget and
-  the row cap count every photo.
-- A row with photos goes in its own request.
-- Jev calls this support a preview: its format, limits and accuracy can change between releases. In our test
-  (October 2026), 15 of 16 photos of lost items landed on the right shelf.
-- Other providers do not read photos yet. A query that sends one stops with a message saying so; with
-  `typed_on_stop = 'row'`, only those rows are skipped, with the reason.
-
-## Cost controls
-
-| Setting | Default | Scope | Meaning |
-| --- | --- | --- | --- |
-| `typed_max_rows` | 1000 | database | most rows one query may send; cached rows are free |
-| `typed_budget_usd` | 1.00 | database | most dollars spent since the extension loaded |
-| `typed_max_input_chars` | 20000 | database | longer inputs are refused, never cut short |
-| `typed_dry_run` | false | session | price the query, call nothing, return `NULL` |
-
-- The limits are database-wide: a new connection or Python cursor does not get a fresh budget. An admin can
-  freeze them with `SET lock_configuration = true`.
-- Each request reserves its estimated cost before it is sent, and the provider's reported tokens replace the
-  estimate afterwards. A profile's first request goes alone, and estimates rise at once when a real bill runs over
-  them, so the budget is passed by at most the misestimate of the requests in flight.
-- A profile's price cannot go below a provider's built-in price, so a `$0` profile cannot switch the Jev budget
-  off.
-- Spend is never reset from SQL. To go past the budget, raise it.
-- Filter cheaply first: in `WHERE created > DATE '2026-09-01' AND typed_is(...)`, DuckDB runs the date check first.
-- A call whose arguments are all fixed values, such as `typed_prob('some text', 'q')`, is answered while DuckDB
-  plans the query, so `EXPLAIN` on it makes the call. Calls over table columns are not affected.
-- `LIMIT` after a `typed_` filter does not bound calls: `WHERE typed_is(...) LIMIT 10` can judge 2,048 rows,
-  because DuckDB works in blocks. Limit before judging instead:
-
-```sql
-FROM (SELECT * FROM bot_answers LIMIT 10) b WHERE typed_is(b, 'the answer is fully supported by the source');
-```
-
-## When a job stops partway
-
-A job stops when it hits the row cap or the budget, when the provider keeps failing, or on Ctrl-C.
-`typed_on_stop` picks what you see:
-
-| `typed_on_stop` | The query | An unanswered row |
-| --- | --- | --- |
-| `'error'` (default) | fails, saying how many rows were answered and what was spent | no rows come back |
-| `'null'` | finishes | `NULL` |
-| `'row'` | finishes | `{value: NULL, error: 'skipped: budget of $1.00 reached'}` |
-
-In `'row'` mode `typed_prob`, `typed_pick` and `typed_score` return `STRUCT(value, error)`; read
-`typed_prob(body, '...').value` and `.error`. `typed_is` stays `BOOLEAN` so it still works in `WHERE`, and
-`typed_ask` always carries an `error` field. The mode is fixed when a query is planned.
-
-- Paid answers are never lost. Every answer is saved in memory (`typed_cache_mb`, default 256, about 1.3 million
-  answers) the moment it arrives, so running the query again pays only for rows not yet answered. When memory runs
-  short, answers from finished queries go first and answers from stopped jobs go last.
-- A running query keeps all of its answers, even past `typed_cache_mb`: a 10 million row job holds about 2 GB. Use
-  the step pattern below for jobs that large.
-- Setup errors always stop the query, in every mode: no key, a rejected key, no price, a bad argument, or an
-  answer the extension cannot read.
-- Once a job stops, it makes no more calls; every remaining row gets the same reason.
-- After `typed_fail_after` failed requests in a row (default 3), calls stop for the rest of the query. The next
-  query tries a single request first.
-- Ctrl-C cancels the whole query. Answers that arrived before it are kept.
-- The cache lives as long as the process. For a job that must survive a crash, write results in steps:
-
-```sql
-INSERT INTO results SELECT id, typed_prob(b, 'the answer is fully supported by the source') FROM bot_answers b WHERE id BETWEEN 1 AND 100000;
-```
+</details>
 
 ## Profiles
+
+A profile is a DuckDB secret that names the provider, model, URL, key and price. `FROM typed_providers()` shows what
+each provider can do.
+
+<details>
+<summary>Profile rules, models, prices and provider differences</summary>
 
 A profile is a DuckDB secret. It holds the provider, model, URL, key and price.
 
@@ -461,12 +498,38 @@ and `[::1]`, matched exactly, so neither a key nor row data crosses a network un
 | Provider | Default model | Rows per request | Price (per million tokens) |
 | --- | --- | --- | --- |
 | `jev` | `jev-latest` | up to 50 (`typed_batch_size`, default 10) | $0.042 in, output free |
+| `gemini` | `gemini-decision-1` | 1 | $0.10 in, output free |
+| `openai_decisions` | `gpt-6-luna` | 1 | $0.10 in, output free |
 | `openai` | none, set `MODEL` | 1 | none, set `USD_PER_MTOK_IN` and `USD_PER_MTOK_OUT` (0 for local) |
+
+```sql
+CREATE SECRET g (TYPE typed_ai, PROVIDER 'gemini', API_KEY getenv('GEMINI_API_KEY'));
+SET typed_profile = 'g';
+FROM typed_providers();   -- what each provider can do
+```
+
+Google's free tier may use what you send to improve its products, and allows 50,000 input tokens a minute
+(about 40 photos); past that, rows fail with HTTP 429. A provider's `confidence` numbers do not mean the
+same thing, so `typed_ask` adds `confidence_means`: `spread` (how bunched the odds are, Jev), `chance_correct`
+(Google) or `unknown` (OpenAI). A row a provider refuses to judge is NULL or carries `refused: ...`.
+The built-in prices are the base rates: a long-input surcharge, if a provider adds one, is not counted against the
+budget.
+
+Rows that share a Jev request are read together, so one row may sway another's answer. `SET typed_batch_size = 1`
+sends each row alone.
+
+A row refused as too long for the model, for its photo or for its content fails alone: it is NULL or carries its
+reason under `typed_on_stop` `'null'` or `'row'`, and the other rows go on. This relies on knowing each service's
+reply: Google's reply for a too-long row is not known yet, so there it may stop the query. A refused row is not
+saved, so a rerun sends it again. A bad key or a bad request stops the query in every mode.
 
 The `openai` provider asks for a one-character answer (`Y`/`N`, a letter, or a digit) and reads the model's odds
 for it. Models or servers that do not return `logprobs`, such as reasoning models, fail with an error.
 
-## Other settings
+</details>
+
+<details>
+<summary>Other settings</summary>
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -477,11 +540,16 @@ for it. Models or servers that do not return `logprobs`, such as reasoning model
 
 HTTP goes through DuckDB's `httpfs`, which is loaded on first use and honours DuckDB's proxy settings.
 
+</details>
+
 ## Build and test
+
+<details>
+<summary>Commands and test files</summary>
 
 ```sh
 GEN=ninja make                         # first build compiles DuckDB too
-python3 test/mock_server.py &          # a stand-in for Jev and OpenAI
+python3 test/mock_server.py &          # a stand-in for every provider
 TYPED_AI_MOCK=http://127.0.0.1:8765 make test
 ./build/release/duckdb                 # typed_ai is built in; LOAD httpfs happens on first use
 ```
@@ -495,3 +563,5 @@ TYPED_AI_MOCK=http://127.0.0.1:8765 make test
 
 Other DuckDB builds load the extension file with `duckdb -unsigned` and
 `LOAD 'build/release/extension/typed_ai/typed_ai.duckdb_extension'`.
+
+</details>

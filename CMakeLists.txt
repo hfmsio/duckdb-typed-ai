@@ -40,6 +40,8 @@ set(EXTENSION_SOURCES
     src/image.cpp
     src/providers/jev.cpp
     src/providers/openai.cpp
+    src/providers/openai_decisions.cpp
+    src/providers/gemini.cpp
     ${DUCKDB_MODULE_BASE_DIR}/third_party/yyjson/yyjson.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})

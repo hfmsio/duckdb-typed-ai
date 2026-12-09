@@ -114,7 +114,7 @@ FROM t ORDER BY id;
 query I
 SELECT typed_ask(body, '{"v": 1, "type": "pick", "question": "topic?", "options": ["quality", "delivery"]}') FROM t WHERE id = 2;
 ----
-{"type":"pick","choice":"delivery","probabilities":{"quality":0.2,"delivery":0.8},"confidence":0.7,"model":"jev-mock-1.0","calibrated":true,"error":null}
+{"type":"pick","choice":"delivery","probabilities":{"quality":0.2,"delivery":0.8},"confidence":0.7,"confidence_means":"spread","model":"jev-mock-1.0","calibrated":true,"error":null}
 
 # A whole row goes in as JSON
 query I
@@ -251,6 +251,94 @@ SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
 ----
 0
 
+# ---- a refused row fails alone ----
+
+statement ok
+SET typed_on_stop = 'row';
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+query III
+SELECT x, p.value, p.error LIKE 'skipped: HTTP 400%max_tokens_exceeded%'
+FROM (SELECT x, typed_prob(x, 'refused row?') p FROM (VALUES ('broken a'), ('toolong b'), ('fine c')) v(x)) ORDER BY x;
+----
+broken a	0.9	NULL
+fine c	0.1	NULL
+toolong b	NULL	true
+
+# the shared request, then each of its three rows alone
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+4
+
+query I
+SELECT typed_prob(content || encode('badphoto'), 'refused photo?').error LIKE '%Invalid image request%' FROM photos WHERE name = 'bag.jpg';
+----
+true
+
+# many refused rows never keep the good ones after them from being sent, on this run or the next
+statement ok
+SET typed_batch_size = 1;
+
+statement ok
+SET typed_concurrency = 1;
+
+query II
+SELECT x, p.value FROM (SELECT x, typed_prob(x, 'bad rows first?') p FROM (VALUES ('toolong 1'), ('toolong 2'), ('toolong 3'), ('toolong 4'), ('zz fine')) v(x)) ORDER BY x DESC LIMIT 1;
+----
+zz fine	0.1
+
+query II
+SELECT x, p.value FROM (SELECT x, typed_prob(x, 'bad rows first?') p FROM (VALUES ('toolong 1'), ('toolong 2'), ('toolong 3'), ('toolong 4'), ('zz new')) v(x)) ORDER BY x DESC LIMIT 1;
+----
+zz new	0.1
+
+statement ok
+RESET typed_batch_size;
+
+statement ok
+RESET typed_concurrency;
+
+# a box Jev gives no confidence for says NULL, never 0
+query II
+SELECT b.left, b.confidence FROM (SELECT typed_box(content || encode('nosure'), 'the strap').value b FROM photos WHERE name = 'bag.jpg');
+----
+0.25	NULL
+
+# any other 400 is the setup's fault, even for a photo: it stops the query in every mode
+statement ok
+CREATE SECRET refuses (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/fail400/v1/systemone');
+
+statement ok
+SET typed_profile = 'refuses';
+
+statement error
+SELECT typed_prob(content, 'bad setup?') FROM photos WHERE name = 'bag.jpg';
+----
+bad request
+
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+RESET typed_on_stop;
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+statement error
+SELECT typed_prob(x, 'refused row, error mode?') FROM (VALUES ('broken a'), ('toolong b')) v(x);
+----
+max_tokens_exceeded
+
+# in error mode too, the shared request is split before giving up
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+3
+
 # ---- answers, OpenAI-compatible ----
 
 statement ok
@@ -272,6 +360,158 @@ query I
 SELECT typed_ask(body, '{"v": 1, "type": "yes_no", "question": "broken part?"}') FROM t WHERE id = 1;
 ----
 {"type":"yes_no","probability":0.9,"model":"mock-small","calibrated":false,"error":null}
+
+# ---- the Google and OpenAI decision APIs ----
+
+statement ok
+CREATE SECRET g (TYPE typed_ai, PROVIDER 'gemini', API_KEY 'gk', URL '${TYPED_AI_MOCK}/gemini/v1beta/decisions');
+
+statement ok
+CREATE SECRET od (TYPE typed_ai, PROVIDER 'openai_decisions', API_KEY 'k', URL '${TYPED_AI_MOCK}/openaid/v1/decisions');
+
+statement ok
+SET typed_profile = 'g';
+
+query IIII
+SELECT id, round(typed_prob(body, 'reports a broken part'), 3), typed_pick(body, 'what is it about?', ['quality', 'delivery', 'price']),
+       round(typed_score(body, 'annoyance', ['calm', 'irritated', 'angry']), 3)
+FROM t WHERE id < 3 ORDER BY id;
+----
+1	0.9	quality	2.0
+2	0.1	delivery	0.0
+
+query I
+SELECT typed_ask(body, '{"v": 1, "type": "pick", "question": "about?", "options": ["quality", "delivery"]}') FROM t WHERE id = 2;
+----
+{"type":"pick","choice":"delivery","probabilities":{"quality":0.2,"delivery":0.8},"confidence":0.6,"confidence_means":"chance_correct","model":"gemini-decision-1","calibrated":true,"error":null}
+
+# a photo goes along, alone or inside a row
+query II
+SELECT typed_is(content, 'is it broken?'), typed_is({photo: content, note: 'x'}, 'is it broken?') FROM photos WHERE name = 'bag.jpg';
+----
+true	true
+
+# a refused row is NULL with its reason; the others are answered
+statement ok
+SET typed_on_stop = 'row';
+
+query III
+SELECT x, p.value, p.error LIKE 'refused: %' FROM (SELECT x, typed_prob(x, 'may it be asked?') p FROM (VALUES ('broken'), ('forbidden')) v(x)) ORDER BY x;
+----
+broken	0.9	NULL
+forbidden	NULL	true
+
+statement ok
+RESET typed_on_stop;
+
+statement error
+SELECT typed_prob('forbidden', 'in error mode?');
+----
+refused:
+
+statement error
+SELECT typed_box(content, 'the strap') FROM photos WHERE name = 'bag.jpg';
+----
+cannot run typed_box. Providers that can: jev.
+
+statement ok
+SET typed_profile = 'od';
+
+query IIII
+SELECT id, round(typed_prob(body, 'reports a broken part'), 3), typed_pick(body, 'what is it about?', ['quality', 'delivery', 'price']),
+       round(typed_score(body, 'annoyance', ['calm', 'irritated', 'angry']), 3)
+FROM t WHERE id < 3 ORDER BY id;
+----
+1	0.9	quality	2.0
+2	0.1	delivery	0.0
+
+query I
+SELECT typed_ask(body, '{"v": 1, "type": "pick", "question": "about?", "options": ["quality", "delivery"]}') FROM t WHERE id = 2;
+----
+{"type":"pick","choice":"delivery","probabilities":{"quality":0.2,"delivery":0.8},"confidence":0.5,"confidence_means":"unknown","model":"luna-mock","calibrated":false,"error":null}
+
+# a photo goes along, alone or inside a row
+query II
+SELECT typed_is(content, 'is it broken?'), typed_is({photo: content, note: 'x'}, 'is it broken?') FROM photos WHERE name = 'bag.jpg';
+----
+true	true
+
+# a refused row is NULL with its reason; the others are answered
+statement ok
+SET typed_on_stop = 'row';
+
+query III
+SELECT x, p.value, p.error LIKE 'refused: %' FROM (SELECT x, typed_prob(x, 'may it be asked?') p FROM (VALUES ('broken'), ('forbidden')) v(x)) ORDER BY x;
+----
+broken	0.9	NULL
+forbidden	NULL	true
+
+statement ok
+RESET typed_on_stop;
+
+statement error
+SELECT typed_prob('forbidden', 'in error mode?');
+----
+refused:
+
+statement error
+SELECT typed_box(content, 'the strap') FROM photos WHERE name = 'bag.jpg';
+----
+cannot run typed_box. Providers that can: jev.
+
+# what yes means, and what a level means, reach the service
+statement ok
+SET typed_profile = 'g';
+
+query II
+SELECT typed_ask('x', '{"v": 1, "type": "yes_no", "question": "described?", "criteria": {"true": "YESDESC"}}')::VARCHAR LIKE '%probability%',
+       typed_ask('x', '{"v": 1, "type": "score", "question": "described level?", "levels": ["low", "high"], "criteria": {"low": "LOWDESC"}}')::VARCHAR LIKE '%score%';
+----
+true	true
+
+statement ok
+SET typed_profile = 'od';
+
+query I
+SELECT typed_ask('x', '{"v": 1, "type": "yes_no", "question": "described?", "criteria": {"true": "YESDESC"}}')::VARCHAR LIKE '%probability%';
+----
+true
+
+# a photo the service cannot read fails that row only
+statement ok
+SET typed_on_stop = 'row';
+
+query II
+SELECT typed_prob('badimage', 'unreadable?').error LIKE 'skipped: HTTP 400%Invalid image data%', typed_prob('fine', 'unreadable?').value
+FROM range(1);
+----
+true	0.1
+
+statement ok
+SET typed_profile = 'g';
+
+query I
+SELECT typed_prob('badimage', 'unreadable?').error LIKE 'skipped: HTTP 400%Unable to process input image%';
+----
+true
+
+statement ok
+RESET typed_on_stop;
+
+# Google says 400 for a wrong key; it still reads as a rejected key
+statement ok
+CREATE SECRET gbad (TYPE typed_ai, PROVIDER 'gemini', API_KEY 'wrong', URL '${TYPED_AI_MOCK}/gemini/v1beta/decisions');
+
+statement ok
+SET typed_profile = 'gbad';
+
+statement error
+SELECT typed_prob('x', 'q');
+----
+the API key was rejected (HTTP 400)
+
+statement ok
+SET typed_profile = 'm';
 
 # ---- breaker: the provider keeps failing ----
 

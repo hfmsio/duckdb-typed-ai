@@ -272,7 +272,7 @@ SELECT typed_is({a: png(1000, 1000) || repeat('a', 12000000)::BLOB, b: png(1000,
 ----
 this row's photos add up to 23.8 MB; one request takes at most 23 MB. Use fewer or smaller photos
 
-# An option's picture must be a photo Jev takes; this is checked before any row is read
+# An option's picture must be a photo (checked while planning) that the provider takes (checked before any call)
 statement error
 SELECT typed_pick(x, 'which?', MAP {'a': encode('not a photo'), 'b': NULL::BLOB}) FROM (SELECT NULL::VARCHAR x);
 ----
@@ -283,29 +283,29 @@ SELECT typed_pick('x', 'which?', MAP {'a': png(100, 100), 'b': NULL::BLOB});
 ----
 the picture for option 'a': this photo is 100 x 100 pixels
 
-# Other providers: photos and typed_box stop with a clear message, or skip just those rows in 'row' mode
+# Other providers: what they can never do stops the query in every mode; a photo row alone is skipped in 'row' mode
 statement ok
 SET typed_profile = 'plain';
 
 statement error
 SELECT typed_is(png(1024, 768), 'is it broken?');
 ----
-sending photos works only with provider 'jev' for now; profile 'plain' uses 'openai'. Add a Jev profile and SET typed_profile to its name
+provider 'openai' (profile 'plain') cannot read photos. Providers that can: jev, gemini, openai_decisions. SET typed_profile to a profile that uses one
 
 statement error
 SELECT typed_is({photo: png(1024, 768), note: 'a mug'}, 'the note matches');
 ----
-sending photos works only with provider 'jev'
+cannot read photos
 
 statement error
 SELECT typed_pick('a mug', 'which?', MAP {'r1': png(1024, 768), 'r2': NULL::BLOB});
 ----
-sending photos works only with provider 'jev'
+cannot use pictures as options. Providers that can: jev.
 
 statement error
 SELECT typed_box(png(1024, 768), 'the mug');
 ----
-typed_box works only with provider 'jev' for now
+cannot run typed_box. Providers that can: jev.
 
 statement ok
 SET typed_on_stop = 'row';
@@ -316,13 +316,18 @@ SET typed_dry_run = false;
 query II
 SELECT v.n, typed_prob(v.x, 'is it broken?').error FROM (VALUES (1, png(1024, 768)), (2, NULL)) v(n, x) ORDER BY 1;
 ----
-1	skipped: sending photos works only with provider 'jev' for now; profile 'plain' uses 'openai'. Add a Jev profile and SET typed_profile to its name
+1	skipped: provider 'openai' (profile 'plain') cannot read photos. Providers that can: jev, gemini, openai_decisions. SET typed_profile to a profile that uses one
 2	NULL
 
-query I
-SELECT typed_box(png(1024, 768), 'the mug').error;
+statement error
+SELECT typed_box(png(1024, 768), 'the mug');
 ----
-skipped: typed_box works only with provider 'jev' for now; profile 'plain' uses 'openai'. Add a Jev profile and SET typed_profile to its name
+cannot run typed_box. Providers that can: jev.
+
+statement error
+SELECT typed_pick('a mug', 'which?', MAP {'r1': png(1024, 768), 'r2': NULL::BLOB});
+----
+cannot use pictures as options. Providers that can: jev.
 
 query I
 SELECT requests FROM typed_usage();
@@ -358,3 +363,12 @@ statement error
 SET typed_budget_usd = 1000;
 ----
 configuration has been locked
+
+# What each provider can do comes from the same facts the checks use
+query IIIII
+SELECT provider, photos, box, rows_per_request, confidence_means FROM typed_providers();
+----
+jev	true	true	50	spread
+gemini	true	false	1	chance_correct
+openai_decisions	true	false	1	unknown
+openai	false	false	1	none

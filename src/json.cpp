@@ -155,6 +155,7 @@ string Answer::ToJson(const Question &question) const {
 		yyjson_mut_obj_add_val(w.doc, obj, "probabilities", probs);
 		if (confidence >= 0) {
 			yyjson_mut_obj_add_real(w.doc, obj, "confidence", confidence);
+			yyjson_mut_obj_add(obj, w.Str("confidence_means"), w.Str(confidence_means));
 		}
 	}
 	yyjson_mut_obj_add(obj, w.Str("model"), w.Str(model));
