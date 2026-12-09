@@ -11,7 +11,8 @@ score, with how sure the model is. A DuckDB extension with a spending cap from t
 | Any chat model that returns `logprobs`, such as a local Ollama | `openai` | no | no | yours |
 
 `gemini` and `openai_decisions` are new in 0.2.0. If `INSTALL typed_ai FROM community` gives you an older version,
-[build from source](#build-and-test). Photos need 0.1.1 or later, which the store serves for DuckDB 2.0 and later.
+[build from source](#build-and-test). Photos need 0.1.1 or later, which the store serves for DuckDB 2.0 and later. If `INSTALL` says the extension is not
+found, update DuckDB.
 
 Two minute tour, one set of SQL functions over Jev, Google, OpenAI and a local model:
 
@@ -38,6 +39,7 @@ To ask another model, add its secret and switch. The queries stay the same.
 ```sql
 CREATE SECRET google (TYPE typed_ai, PROVIDER 'gemini', API_KEY getenv('GEMINI_API_KEY'));
 CREATE SECRET openai (TYPE typed_ai, PROVIDER 'openai_decisions', API_KEY getenv('OPENAI_API_KEY'));
+-- local needs Ollama running and `ollama pull gemma2:2b` (or any model you have)
 CREATE SECRET local  (TYPE typed_ai, PROVIDER 'openai', MODEL 'gemma2:2b',
   URL 'http://localhost:11434/v1/chat/completions', USD_PER_MTOK_IN 0, USD_PER_MTOK_OUT 0);
 SET typed_profile = 'google';   -- or 'openai', 'local', 'jev'
@@ -146,7 +148,8 @@ first when it might be missing.
 
 - Each side must be 280 to 1568 pixels and each file at most 16 MB; one row's photos together, including option
   pictures, at most 23 MB. Jev refuses other sizes, so typed_ai checks first and sends nothing for those rows. To
-  shrink a folder: `magick mogrify -resize '1568x1568>' *.jpg`.
+  shrink a folder: `magick mogrify -resize '1568x1568>' *.jpg` (it overwrites the files, so work on copies; a side under 280 pixels needs a larger original). For
+  PNG files use `*.png`.
 - A photo costs about one input token per 380 pixels: a 1024 x 768 photo is about $0.0001 with Jev. Option
   pictures go with every row, so four of them make each row about five times the price. Dry runs, the budget and
   the row cap count every photo.
@@ -227,7 +230,8 @@ In `'row'` mode `typed_prob`, `typed_pick` and `typed_score` return `STRUCT(valu
   answer the extension cannot read.
 - Once a job stops, it makes no more calls; every remaining row gets the same reason.
 - After `typed_fail_after` failed requests in a row (default 3), calls stop for the rest of the query. The next
-  query tries a single request first.
+  query tries a single request first. Requests already on their way still finish, so with `typed_concurrency` above 1
+  a few more may be sent.
 - Ctrl-C cancels the whole query. Answers that arrived before it are kept.
 - The cache lives as long as the process. For a job that must survive a crash, write results in steps:
 
@@ -547,9 +551,13 @@ HTTP goes through DuckDB's `httpfs`, which is loaded on first use and honours Du
 <details>
 <summary>Commands and test files</summary>
 
+Needs git, CMake, Ninja, Python and a C++ compiler. The build is for DuckDB v1.5.6, which it compiles too.
+
 ```sh
-GEN=ninja make                         # first build compiles DuckDB too
-python3 test/mock_server.py &          # a stand-in for every provider
+git clone --recurse-submodules https://github.com/hfmsio/duckdb-typed-ai
+cd duckdb-typed-ai
+GEN=ninja make                         # the first build takes a while
+python3 test/mock_server.py 8765 &     # a stand-in for every provider; use another port if 8765 is taken
 TYPED_AI_MOCK=http://127.0.0.1:8765 make test
 ./build/release/duckdb                 # typed_ai is built in; LOAD httpfs happens on first use
 ```

@@ -32,9 +32,12 @@ string JevPhotoProblem(const Photo &photo) {
 		                          file_bytes / MB);
 	}
 	if (image.width < MIN_SIDE || image.height < MIN_SIDE || image.width > MAX_SIDE || image.height > MAX_SIDE) {
-		return StringUtil::Format("this photo is %d x %d pixels; each side must be %d to %d. Resize it first, e.g. "
-		                          "magick mogrify -resize '1568x1568>' *.jpg",
-		                          image.width, image.height, MIN_SIDE, MAX_SIDE);
+		// The shrink command only helps a photo that is too big.
+		auto small = image.width < MIN_SIDE || image.height < MIN_SIDE;
+		return StringUtil::Format("this photo is %d x %d pixels; each side must be %d to %d. %s", image.width,
+		                          image.height, MIN_SIDE, MAX_SIDE,
+		                          small ? "Use a larger original"
+		                                : "Resize it first, e.g. magick mogrify -resize '1568x1568>' *.jpg");
 	}
 	return "";
 }

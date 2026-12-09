@@ -210,7 +210,7 @@ large	skipped: this photo is 1569 x 400 pixels; each side must be 280 to 1568. R
 not a photo	dry run: no call made
 ok jpg	dry run: no call made
 ok png	dry run: no call made
-small	skipped: this photo is 279 x 600 pixels; each side must be 280 to 1568. Resize it first, e.g. magick mogrify -resize '1568x1568>' *.jpg
+small	skipped: this photo is 279 x 600 pixels; each side must be 280 to 1568. Use a larger original
 
 statement ok
 RESET typed_on_stop;

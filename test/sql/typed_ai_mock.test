@@ -77,6 +77,12 @@ SELECT count(typed_prob(body, 'q3b')) FROM big;
 ----
 <REGEX>:.*budget of \$0\.00006 reached.*and \$[0-9]+\.[0-9]+ has been spent.*
 
+# A typed-in value is run while the query is planned; the error must still reach the user
+statement error
+SELECT typed_prob('a typed-in value', 'does a fixed value fail loudly?');
+----
+budget of $0.00006 reached
+
 # A rerun after raising the budget pays only for rows not yet answered
 statement ok
 SET typed_budget_usd = 10;

@@ -386,6 +386,11 @@ vector<Answer> Run(ClientContext &context, QueryState &qs, OnStop mode, const ve
 
 	auto stopped = qs.StopReason();
 	if (!stopped.empty()) {
+		// DuckDB drops errors raised while it folds fixed values at planning and runs the call again, so a stopped job
+		// must fail here too or that second run would quietly return NULL.
+		if (mode == OnStop::ERROR) {
+			throw InvalidInputException(StopMessage(context, qs, stopped));
+		}
 		for (auto i : todo) {
 			answers[i].error = "skipped: " + stopped;
 		}
