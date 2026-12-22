@@ -10,9 +10,9 @@ score, with how sure the model is. A DuckDB extension with a spending cap from t
 | [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) | `openai_decisions` | yes | no | 0.10 |
 | Any chat model that returns `logprobs`, such as a local Ollama | `openai` | no | no | yours |
 
-`gemini` and `openai_decisions` are new in 0.2.0. If `INSTALL typed_ai FROM community` gives you an older version,
-[build from source](#build-and-test). Photos need 0.1.1 or later, which the store serves for DuckDB 2.0 and later. If `INSTALL` says the extension is not
-found, update DuckDB.
+`gemini` and `openai_decisions` are new in 0.2.0, which the store serves for DuckDB 1.5.6 and 2.0.1. If `INSTALL` says the
+extension is not found, or gives you an older version, update DuckDB or [build from source](#build-and-test). Photos need
+0.1.1 or later.
 
 Two minute tour, one set of SQL functions over Jev, Google, OpenAI and a local model:
 
@@ -170,7 +170,8 @@ first when it might be missing.
   lowers the risk without removing it. Do not use `typed_is` as a security gate.
 - `calibrated` in `typed_ask` is the vendor's own claim (Jev and Google make it); typed_ai has not tested it.
 - By default a query sends at most 1,000 rows and the extension spends at most $1. `SET typed_dry_run = true` prices a
-  query without calling anything.
+  query without calling anything. It returns `NULL`, so a `typed_is` in a `WHERE` keeps no rows: that is not an answer.
+- A secret lasts for one DuckDB session. In a new session, run `CREATE SECRET` again (or use `CREATE PERSISTENT SECRET`).
 - A job that stops keeps the answers you paid for.
 
 <details>
