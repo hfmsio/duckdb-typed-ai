@@ -25,12 +25,12 @@ void AddTextBlock(JsonWriter &w, yyjson_mut_val *blocks, const string &text) {
 //! Text alone is a string. With photos: the row's text, then each photo after the name the text calls it by.
 yyjson_mut_val *InputValue(JsonWriter &w, const Item &item) {
 	if (item.photos.empty()) {
-		return w.Str(item.input);
+		return w.Str(item.Input());
 	}
 	auto blocks = yyjson_mut_arr(w.doc);
-	bool only_photo = item.photos.size() == 1 && item.input == item.photos[0].ref;
+	bool only_photo = item.photos.size() == 1 && item.Input() == item.photos[0].ref;
 	if (!only_photo) {
-		AddTextBlock(w, blocks, item.input);
+		AddTextBlock(w, blocks, item.Input());
 	}
 	for (auto &photo : item.photos) {
 		if (!only_photo) {
@@ -155,7 +155,7 @@ public:
 		}
 		auto a = Field(Field(root, "answers"), "q0");
 		if (!a) {
-			throw InvalidInputException("typed_ai: Gemini returned no answer: %s", body.substr(0, 300));
+			throw InvalidInputException("typed_ai: Gemini returned no answer: %s", Clip(body, 300));
 		}
 		answer.confidence = GetNumber(Field(a, "confidence"));
 		if (q.kind == Kind::YES_NO) {
@@ -175,7 +175,7 @@ public:
 			}
 		}
 		if (answer.value < 0 || (q.kind == Kind::PICK && answer.choice.empty())) {
-			throw InvalidInputException("typed_ai: Gemini sent an answer without a value: %s", body.substr(0, 300));
+			throw InvalidInputException("typed_ai: Gemini sent an answer without a value: %s", Clip(body, 300));
 		}
 		return {answer};
 	}

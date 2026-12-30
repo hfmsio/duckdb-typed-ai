@@ -64,6 +64,16 @@ SELECT typed_ask(v, '{"v": 1, "type": "maybe", "question": "q"}') FROM (VALUES (
 "type" must be "yes_no", "pick" or "score"
 
 statement error
+SELECT typed_ask(v, '{"v": 1, "questions": {}}') FROM (VALUES ('a')) t(v);
+----
+must be an object with 1 to 50 named questions
+
+statement error
+SELECT typed_ask(v, '{"v": 1, "questions": {"a": {"type": "yes_no", "question": "q"}, "a": {"type": "yes_no", "question": "r"}}}') FROM (VALUES ('a')) t(v);
+----
+two questions named 'a'
+
+statement error
 SET typed_on_stop = 'sometimes';
 ----
 typed_on_stop must be 'error', 'null' or 'row'
@@ -372,3 +382,35 @@ jev	true	true	50	spread
 gemini	true	false	1	chance_correct
 openai_decisions	true	false	1	unknown
 openai	false	false	1	none
+
+# ---- typed_text and typed_fill: what is checked before any call ----
+
+query T
+SELECT provider FROM typed_providers() WHERE writes_text;
+----
+openai
+
+query T
+SELECT typeof(typed_fill(NULL::VARCHAR, 'x', {item: 'VARCHAR', n: 'INTEGER', tags: 'VARCHAR[]', kind: ['a', 'b'], seen: {day: 'DATE'}}));
+----
+STRUCT(item VARCHAR, n INTEGER, tags VARCHAR[], kind ENUM('a', 'b'), seen STRUCT("day" DATE))
+
+statement error
+SELECT typed_fill('x', 'y', 'VARCHAR');
+----
+typed_fill needs its fields as a fixed struct
+
+statement error
+SELECT typed_fill(s.x, 'y', {a: s.x}) FROM (SELECT 'VARCHAR' AS x FROM range(2)) s;
+----
+typed_fill needs its fields as a fixed struct
+
+statement error
+SELECT typed_fill('x', 'y', {a: 'BLOB'});
+----
+field 'fields.a' cannot be BLOB
+
+statement error
+SELECT typed_fill('x', 'y', {a: ['one', 'one']});
+----
+must be different and not empty

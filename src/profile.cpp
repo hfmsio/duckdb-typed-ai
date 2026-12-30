@@ -53,16 +53,16 @@ bool IsLoopback(const string &host) {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1";
 }
 
-unique_ptr<SecretEntry> FindSecret(ClientContext &context, const string &name) {
+unique_ptr<SecretEntry> FindSecret(ClientContext &context, const string &name, const string &setting) {
 	auto &secrets = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 	if (!name.empty()) {
 		auto entry = secrets.GetSecretByName(transaction, name);
 		if (!entry || Str(entry->secret->GetType()) != SECRET_TYPE) {
 			throw InvalidInputException(
-			    "typed_ai: typed_profile is '%s', but there is no typed_ai secret with that name. "
-			    "Create it with CREATE SECRET %s (TYPE typed_ai, PROVIDER 'jev', API_KEY '...')",
-			    name, name);
+			    "typed_ai: %s is '%s', but there is no typed_ai secret with that name. "
+			    "Create it with CREATE SECRET %s (TYPE typed_ai, PROVIDER '...', API_KEY '...'); the providers are %s",
+			    setting, name, name, StringUtil::Join(Provider::Names(), ", "));
 		}
 		return entry;
 	}
@@ -117,9 +117,10 @@ unique_ptr<Provider> Provider::Create(const string &name) {
 	                            StringUtil::Join(Names(), ", "));
 }
 
-Profile ResolveProfile(ClientContext &context, const string &name, unique_ptr<Provider> &provider) {
+Profile ResolveProfile(ClientContext &context, const string &name, unique_ptr<Provider> &provider,
+                       const string &setting) {
 	Profile profile;
-	auto entry = FindSecret(context, name);
+	auto entry = FindSecret(context, name, setting);
 	if (entry) {
 		auto &secret = dynamic_cast<const KeyValueSecret &>(*entry->secret);
 		profile.name = Str(secret.GetName());
@@ -140,7 +141,8 @@ Profile ResolveProfile(ClientContext &context, const string &name, unique_ptr<Pr
 	profile.url = profile.url.empty() ? provider->DefaultUrl() : profile.url;
 
 	// A built-in price is a floor: a profile priced at $0 cannot switch the budget off.
-	auto builtin = provider->DefaultPrice();
+	auto url = ParseUrl(profile.url);
+	auto builtin = provider->PriceAt(url.host);
 	if (builtin.Known()) {
 		profile.price = Price(MaxValue(builtin.in, profile.price.in), MaxValue(builtin.out, profile.price.out));
 	}
@@ -155,7 +157,6 @@ Profile ResolveProfile(ClientContext &context, const string &name, unique_ptr<Pr
 		                            "USD_PER_MTOK_IN and USD_PER_MTOK_OUT to the secret (0 for a local server)",
 		                            profile.name);
 	}
-	auto url = ParseUrl(profile.url);
 	if (url.scheme != "https" && !(url.scheme == "http" && IsLoopback(url.host))) {
 		throw InvalidInputException("typed_ai: profile '%s' has URL '%s'. Use https: plain http is allowed only for "
 		                            "localhost, so a key or row data never crosses a network unencrypted",

@@ -5,7 +5,9 @@ Paths:  /jev/v1/systemone              answers like Jev
         /openai/v1/chat/completions    answers like an OpenAI-compatible server with logprobs
         /gemini/v1beta/decisions       answers like Google's Decisions API; "forbidden" in a row blocks it
         /openaid/v1/decisions          answers like OpenAI's Decisions API; "forbidden" in a row is refused
-        /<fault>/...                   fails first: fail500, fail429, fail401, fail400, garbage, nologprobs, slow (2 s)
+        /<fault>/...                   fails first: fail500, fail429, fail401, fail400, garbage, nologprobs, slow (2 s),
+                                         echo200 (repeats the key), accents,
+                                         nousage, flips (only for "downtime")
         /count  /reset                 requests seen since the last reset
 
 Answers follow simple rules so tests can predict them: yes/no is 0.9 when the text says "broken", else 0.1;
@@ -14,6 +16,14 @@ the number of "!" (capped); a box is always left 0.25, top 0.1, right 0.75, bott
 A photo is judged on its file bytes, so a test photo can carry the word in its header. Photos need Jev's preview
 header and every asset must be used, as Jev requires; /photos counts the photos seen.
 
+Written answers (typed_text, typed_fill): the reply is whatever follows "reply:" in the row, so a test decides what the
+model says. "forbidden" is refused and "endless" is cut off at the token limit.
+
+typed_fill_sure: every value is supported (0.8); one starting "invented" is also called made up (0.9, else 0.05).
+
+A Jev row over 32,000 letters needs the long-context header, and a shorter one must not have it.
+
+A row saying "crowded" fits with one question only.
 A row saying "toolong" gets Jev's context error; a photo holding "badphoto" is refused; one holding "nosure" gets a
 box with no confidence.
 
@@ -23,12 +33,14 @@ Run: python3 test/mock_server.py [port]   (default 8765)
 import base64
 import json
 import math
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 lock = threading.Lock()
+turns = {}  # how often a "||" row was asked
 count = 0
 photos = 0
 
@@ -69,7 +81,14 @@ def jev_answer(body):
             json.dumps(state[instructions["row"].strip("`")]) if isinstance(instructions, dict) else json.dumps(state)
         )
         if q["type"] == "noul":
-            answers[qid] = {"type": "noul", "noul": judge(text, "yes_no", [])["yes"]}
+            asked = json.dumps(instructions)
+            if "supports this value" in asked:  # typed_fill_sure's two questions
+                yes = 0.8
+            elif "was made up" in asked:
+                yes = 0.9 if re.search(r"value\W+invented", text) else 0.05
+            else:
+                yes = judge(text, "yes_no", [])["yes"]
+            answers[qid] = {"type": "noul", "noul": yes}
         elif q["type"] == "box":
             box = {"left": 0.25, "top": 0.1, "right": 0.75, "bottom": 0.9}
             answers[qid] = {"type": "box", "box": box, "confidence": None if "nosure" in text else 0.8}
@@ -90,8 +109,38 @@ def jev_answer(body):
     return {"model": "jev-mock-1.0", "answers": answers, "usage": {"input_tokens": 1000, "output_tokens": 10}}
 
 
+def written_answer(body, prompt):
+    row = prompt[len("Input:\n") :].split("\n\nTask: ")[0]
+    if "||" in row:  # one reply for each time this row is asked
+        with lock:
+            turn = turns[row] = turns.get(row, -1) + 1
+        row = row.split("||")[turn]
+    message, finish = {"role": "assistant", "content": row.split("reply:")[-1].strip()}, "stop"
+    if "response_format" in body:
+        spec = body["response_format"]["json_schema"]
+        assert spec["strict"] and spec["schema"]["required"] == list(spec["schema"]["properties"])
+        assert all(f"- {name}: " in prompt for name in spec["schema"]["properties"])
+    if "forbidden" in row:
+        message = {"role": "assistant", "content": None, "refusal": "I can't help with that."}
+    if "endless" in row:
+        finish = "length"
+    choice = {"index": 0, "message": message, "finish_reason": finish}
+    usage = {"prompt_tokens": 100, "completion_tokens": min(20, body["max_tokens"])}
+    return {"model": "mock-writer", "choices": [choice], "usage": usage}
+
+
 def openai_answer(body, with_logprobs=True):
     prompt = body["messages"][-1]["content"]
+    if isinstance(prompt, list):  # photos: each is named, then shown
+        shown = {}
+        for name, image in zip(prompt[1::2], prompt[2::2]):
+            shown[name["text"].rstrip(":")] = photo_text(image["image_url"]["url"].split(";base64,")[1])
+        prompt = prompt[0]["text"]
+        for ref, seen in shown.items():
+            assert ref in prompt
+            prompt = prompt.replace(ref, seen)
+    if "\n\nTask: " in prompt:
+        return written_answer(body, prompt)
     lines = prompt.split("\n")
     options = [l.split(") ", 1)[1].split(" (")[0] for l in lines if len(l) > 2 and l[1] == ")"]
     labels = [l[0] for l in lines if len(l) > 2 and l[1] == ")"]
@@ -181,6 +230,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Request-Id", "req_mock")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -218,11 +268,17 @@ class Handler(BaseHTTPRequestHandler):
         if fault == "fail429":
             return self.reply(429, {"error": "slow down"}, {"Retry-After": "0"})
         if fault == "fail401":
-            return self.reply(401, {"error": "bad key"})
+            return self.reply(401, {"error": "bad key: sk-par***tial"})
         if fault == "fail400":
-            return self.reply(400, {"error": "bad request"})
+            return self.reply(400, {"error": "bad request from " + self.headers.get("Authorization", "")})
         if fault == "slow":
             time.sleep(2)
+        if fault == "echo200":
+            return self.reply(200, {"hello": "." * 270 + self.headers.get("Authorization", "")})
+        if fault == "flips" and "downtime" in json.dumps(body):
+            return self.reply(500, {"error": "boom"})
+        if fault == "accents":  # cut anywhere, this splits a letter
+            return self.reply(500, ("a" + "\u00e9" * 6000).encode())
         if fault == "garbage":
             return self.reply(200, b"not json")
         assets = body.get("assets", {})
@@ -234,10 +290,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "an asset is not referenced"})
             with lock:
                 photos += len(assets)
+        if "systemone" in self.path:
+            is_long = len(json.dumps(body["state"])) > 32000
+            if is_long != (self.headers.get("TypeSafe-Danger-Zone-Long-Context") == "true"):
+                return self.reply(400, {"detail": {"error_type": "max_tokens_exceeded"}})
         if "toolong" in json.dumps(body.get("state", "")):
+            return self.reply(400, {"detail": {"error_type": "max_tokens_exceeded"}})
+        if "crowded" in json.dumps(body.get("state", "")) and len(body.get("questions", [])) > 1:
             return self.reply(400, {"detail": {"error_type": "max_tokens_exceeded"}})
         if any(b"badphoto" in base64.b64decode(a["data_base64"]) for a in assets.values()):
             return self.reply(400, {"detail": {"error_type": "api_usage_error", "message": "Invalid image request."}})
+        if "chat/completions" in self.path and "image_url" in json.dumps(body):
+            photo = photo_text(body["messages"][-1]["content"][2]["image_url"]["url"].split(";base64,")[1])
+            if "badimage" in photo:
+                return self.reply(400, {"error": {"message": "unsupported image", "code": "image_parse_error"}})
         if "decisions" in self.path and "badimage" in json.dumps(body):
             # What each service really says about a photo it cannot read
             google = {"message": "Unable to process input image.", "code": "invalid_request"}
@@ -252,7 +318,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401, {"error": "bad key"})
             return self.reply(200, openai_decision(body))
         if "chat/completions" in self.path:
-            return self.reply(200, openai_answer(body, with_logprobs=fault != "nologprobs"))
+            answer = openai_answer(body, with_logprobs=fault != "nologprobs")
+            if fault == "nousage":
+                del answer["usage"]
+            return self.reply(200, answer)
         return self.reply(200, jev_answer(body))
 
 

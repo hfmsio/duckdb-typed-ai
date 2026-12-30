@@ -37,6 +37,7 @@ set(EXTENSION_SOURCES
     src/runner.cpp
     src/profile.cpp
     src/json.cpp
+    src/fields.cpp
     src/image.cpp
     src/providers/jev.cpp
     src/providers/openai.cpp

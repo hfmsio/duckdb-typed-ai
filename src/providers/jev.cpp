@@ -3,6 +3,8 @@
 #include "typed_ai/json.hpp"
 #include "typed_ai/provider.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 namespace typed_ai {
 
@@ -15,6 +17,9 @@ constexpr idx_t MB = idx_t(1024) * 1024;
 constexpr idx_t MAX_FILE_BYTES = 16 * MB;
 // A request is at most 32 MB, and a photo grows by a third when sent as text; leave room for the rest.
 constexpr idx_t MAX_REQUEST_PHOTO_BYTES = 23 * MB;
+// Tokens Jev takes for a row and one question without the long-context header:
+// https://docs.typesafe.ai/models.md#long-context
+constexpr idx_t SHORT_CONTEXT = 32000;
 
 //! Jev refuses, never resizes, so the message says how to fix the file.
 string JevPhotoProblem(const Photo &photo) {
@@ -143,8 +148,17 @@ public:
 		return status == 413 || (status == 400 && (StringUtil::Contains(body, "max_tokens_exceeded") ||
 		                                           StringUtil::Contains(body, "Invalid image request")));
 	}
+	string Advice(const Profile &profile, const string &body) const override {
+		return !profile.long_rows && StringUtil::Contains(body, "max_tokens_exceeded")
+		           ? ". The row is too long for Jev: shorten it, or SET typed_long_rows = true"
+		           : "";
+	}
 	Price DefaultPrice() const override {
 		return Price(0.042, 0);
+	}
+	//! The address that stays in the United States costs a tenth more.
+	Price PriceAt(const string &host) const override {
+		return host == "api.us.typesafe.ai" ? Price(0.0462, 0) : DefaultPrice();
 	}
 	string DefaultUrl() const override {
 		return "https://api.typesafe.ai/v1/systemone";
@@ -160,17 +174,25 @@ public:
 		auto questions = yyjson_mut_obj(w.doc);
 		auto assets = yyjson_mut_obj(w.doc);
 
-		if (items.size() == 1) {
-			// One row: the row is the whole state, the question is asked plainly.
-			yyjson_mut_obj_add_val(w.doc, root, "state", InputValue(w, items[0].input));
-			yyjson_mut_obj_add_val(w.doc, questions, "q0",
-			                       QuestionJson(w, *items[0].question, w.Str(items[0].question->text)));
+		auto rows = NumberInputs(items);
+		bool one_row = *std::max_element(rows.begin(), rows.end()) == 0;
+		if (one_row) {
+			// One row: the row is the whole state, and its questions are asked plainly.
+			yyjson_mut_obj_add_val(w.doc, root, "state", InputValue(w, items[0].Input()));
+			for (idx_t i = 0; i < items.size(); i++) {
+				yyjson_mut_obj_add(questions, w.Str("q" + to_string(i)),
+				                   QuestionJson(w, *items[i].question, w.Str(items[i].question->text)));
+			}
 		} else {
 			// Several rows: each row is a named field of the state, and each question points at its row.
 			auto state = yyjson_mut_obj(w.doc);
+			idx_t written = 0;
 			for (idx_t i = 0; i < items.size(); i++) {
-				auto row = "r" + to_string(i);
-				yyjson_mut_obj_add(state, w.Str(row), InputValue(w, items[i].input));
+				auto row = "r" + to_string(rows[i]);
+				if (rows[i] == written) {
+					yyjson_mut_obj_add(state, w.Str(row), InputValue(w, items[i].Input()));
+					written++;
+				}
 				auto instructions = yyjson_mut_obj(w.doc);
 				yyjson_mut_obj_add(instructions, w.Str("row"), w.Str("`" + row + "`"));
 				yyjson_mut_obj_add(instructions, w.Str("question"), w.Str(items[i].question->text));
@@ -196,8 +218,30 @@ public:
 			// Jev's photo support is a preview and must be asked for on each request.
 			call.headers.emplace_back("TypeSafe-Danger-Zone-Images", "true");
 		}
+		if (profile.long_rows && one_row && MostTokens(items) > SHORT_CONTEXT) {
+			// Only for a single long row: rows that are too long together are split by the caller.
+			call.headers.emplace_back("TypeSafe-Danger-Zone-Long-Context", "true");
+		}
 		call.body = w.Write(root);
 		return call;
+	}
+
+	//! An upper limit for one row and its questions: a token is at least one byte.
+	idx_t MostTokens(const vector<Item> &items) const {
+		auto tokens = items[0].Input().size();
+		for (auto &photo : items[0].photos) {
+			tokens += PhotoTokens(photo.image);
+		}
+		for (auto &item : items) {
+			tokens += item.question->text.size() + item.question->criteria_json.size();
+			for (auto &option : item.question->options) {
+				tokens += option.size();
+			}
+			for (auto &photo : item.question->photos) {
+				tokens += PhotoTokens(photo.image);
+			}
+		}
+		return tokens;
 	}
 
 	vector<Answer> Parse(const string &body, const vector<Item> &items, Usage &usage) const override {
@@ -205,7 +249,7 @@ public:
 		auto root = parsed.doc ? parsed.Root() : nullptr;
 		auto answers = Field(root, "answers");
 		if (!yyjson_is_obj(answers)) {
-			throw InvalidInputException("typed_ai: Jev returned no answers: %s", body.substr(0, 300));
+			throw InvalidInputException("typed_ai: Jev returned no answers: %s", Clip(body, 300));
 		}
 		auto model = GetString(root, "model");
 		auto used = Field(root, "usage");

@@ -38,6 +38,13 @@ template <class T>
 inline T *MutableData(Vector &vector) {
 	return FlatVector::GetDataMutable<T>(vector);
 }
+inline bool TryCast(const Value &value, const LogicalType &type, Value &result) {
+	auto cast = value.DefaultTryCastAs(type);
+	if (cast) {
+		result = *cast;
+	}
+	return bool(cast);
+}
 #else
 using NameList = vector<string>;
 
@@ -56,6 +63,10 @@ inline vector<LogicalType> &Arguments(ScalarFunction &function) {
 template <class T>
 inline T *MutableData(Vector &vector) {
 	return FlatVector::GetData<T>(vector);
+}
+inline bool TryCast(const Value &value, const LogicalType &type, Value &result) {
+	string error;
+	return value.DefaultTryCastAs(type, result, &error);
 }
 #endif
 

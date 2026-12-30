@@ -14,6 +14,10 @@ public:
 	virtual Capabilities Caps() const = 0;
 	//! Price.Known() is false when the provider has no public price table.
 	virtual Price DefaultPrice() const = 0;
+	//! The price at this host, where a provider charges more for one of its addresses.
+	virtual Price PriceAt(const string &host) const {
+		return DefaultPrice();
+	}
 	virtual string DefaultUrl() const = 0;
 	//! Empty when the profile must name a model.
 	virtual string DefaultModel() const = 0;
@@ -37,6 +41,11 @@ public:
 	//! True when a refused request is the fault of the rows in it (too big, bad photo), not of the setup.
 	virtual bool RowRejected(int status, const string &body) const {
 		return false;
+	}
+
+	//! What the user can do about a refused row, or empty. Added to the reason.
+	virtual string Advice(const Profile &profile, const string &body) const {
+		return "";
 	}
 
 	//! True when this reply means the key itself is wrong.

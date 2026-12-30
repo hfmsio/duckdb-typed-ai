@@ -620,7 +620,7 @@ SET typed_max_input_chars = 10;
 query II
 SELECT typed_prob('short', 'q').value, typed_prob('this is far longer than ten', 'q').error;
 ----
-0.1	skipped: input of 27 characters is over typed_max_input_chars (10)
+0.1	skipped: input of 27 bytes is over typed_max_input_chars (10)
 
 # ---- paid answers are kept: pinning and eviction order ----
 # About 5,000 answers fit in 1 MB (roughly 200 bytes each); the numbers below hold for 4,000 to 8,000.
@@ -714,3 +714,1421 @@ query I
 SELECT content::INTEGER > 0 FROM read_text('${TYPED_AI_MOCK}/count');
 ----
 true
+
+# ---- typed_text and typed_fill ----
+
+statement ok
+RESET typed_dry_run;
+
+statement ok
+SET GLOBAL typed_budget_usd = 1000;
+
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET typed_on_stop = 'error';
+
+# A decision-only provider says how to pick a writer
+statement error
+SELECT typed_text(body, 'shorten') FROM t WHERE id = 1;
+----
+cannot write text. Providers that can: openai. SET typed_text_profile to a profile that uses one
+
+statement ok
+CREATE SECRET w (TYPE typed_ai, PROVIDER 'openai', MODEL 'writer', URL '${TYPED_AI_MOCK}/openai/v1/chat/completions',
+  USD_PER_MTOK_IN 1, USD_PER_MTOK_OUT 10);
+
+statement ok
+SET typed_text_profile = 'w';
+
+# One query, two AIs: w writes, m judges what it wrote
+query TR
+SELECT said, typed_prob(said, 'something is wrong') FROM (SELECT typed_text('reply: it is broken', 'say it') AS said);
+----
+it is broken	0.9
+
+query IIIII
+SELECT f.item, f.n, f.day, f.kind, f.tags
+FROM (SELECT typed_fill('reply: {"kind": "bag", "n": 2, "day": "2026-12-03", "item": null, "tags": ["a", "b"]}', 'fill',
+  {item: 'VARCHAR', n: 'INTEGER', day: 'DATE', kind: ['bag', 'phone'], tags: 'VARCHAR[]'}) AS f);
+----
+NULL	2	2026-12-03	bag	[a, b]
+
+# A reply that does not fit is that row's error, and the other rows are still answered
+statement ok
+SET typed_on_stop = 'row';
+
+query ITT
+SELECT i, r.value, r.error FROM (SELECT i, typed_fill(row, 'fill', {n: 'INTEGER', kind: ['bag', 'phone']}) AS r FROM (VALUES
+  (1, 'reply: {"n": 1, "kind": "bag"}'),
+  (2, 'reply: {"n": 1, "kind": "hat"}'),
+  (3, 'reply: {"n": 2.5, "kind": "bag"}'),
+  (4, 'reply: {"n": 1}'),
+  (5, 'reply: sorry, no'),
+  (6, 'forbidden'),
+  (7, 'endless reply: {"n": 1')) v(i, row)) ORDER BY i;
+----
+1	{'n': 1, 'kind': bag}	NULL
+2	NULL	the model's answer for 'kind' is not exactly one of: bag | phone (it wrote: {"n": 1, "kind": "hat"})
+3	NULL	the model's answer for 'n' is not whole number (it wrote: {"n": 2.5, "kind": "bag"})
+4	NULL	the model left out 'kind' (it wrote: {"n": 1})
+5	NULL	the model did not write the fields as JSON (does this server support json_schema?) (it wrote: sorry, no)
+6	NULL	refused: the model would not answer this row
+7	NULL	the answer was cut off at 500 tokens (typed_max_output_tokens)
+
+# Saved answers are free, and other fields are another question
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+----
+ok
+
+query II
+SELECT typed_fill('reply: {"n": 7}', 'fill', {n: 'INTEGER'}).value.n, typed_fill('reply: {"n": 7}', 'fill', {n: 'DOUBLE'}).value.n;
+----
+7	7.0
+
+query I
+SELECT sum(typed_fill('reply: {"n": 7}', 'fill', {n: 'INTEGER'}).value.n) FROM range(3);
+----
+21
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+2
+
+# The budget counts the longest answer allowed, so it holds whatever the model writes
+statement ok
+SET typed_dry_run = true;
+
+statement ok
+CREATE TABLE before AS SELECT dry_run_usd AS usd FROM typed_usage();
+
+statement ok
+SELECT typed_text('a new row', 'say it');
+
+query I
+SELECT dry_run_usd - usd >= 500 * 10 / 1e6 FROM typed_usage(), before;
+----
+true
+
+statement ok
+RESET typed_dry_run;
+
+# ---- typed_fill_sure: both of the judge's questions count, and a NULL field is not judged ----
+
+query IIIIII
+SELECT r.value.a, r.sure.a, r.value.b, r.sure.b, r.sure.c, r.error FROM (SELECT
+  typed_fill_sure('reply: {"a": "real", "b": "invented", "c": null}', 'fill', {a: 'VARCHAR', b: 'VARCHAR', c: 'DATE'}) AS r);
+----
+real	0.8	invented	0.1	NULL	NULL
+
+query IIII
+SELECT r.value, r.sure, r.odds['tools'], r.error FROM (SELECT typed_pick_sure('a box of food', 'which shelf?', ['tools', 'food', 'other']) AS r);
+----
+food	0.8	0.1	NULL
+
+# When the judge refuses, the filled values stay and the reason is shown
+statement ok
+SET typed_profile = 'od';
+
+query III
+SELECT r.value.a, r.sure.a, r.error FROM (SELECT typed_fill_sure('reply: {"a": "a forbidden word"}', 'x', {a: 'VARCHAR'}) AS r);
+----
+NULL	NULL	refused: the model would not answer this row
+
+query III
+SELECT r.value.a, r.sure.a, r.error FROM (SELECT typed_fill_sure('reply: {"a": "\u0066orbidden"}', 'x', {a: 'VARCHAR'}) AS r);
+----
+forbidden	NULL	check of 'a' refused: OpenAI refused to answer this row
+
+# ---- typed_fallback ----
+
+statement ok
+CREATE TABLE found_rows AS SELECT * FROM (VALUES (1, 'it is broken'), (2, 'forbidden and broken'), (3, 'it is fine')) v(id, body);
+
+statement ok
+SET typed_on_stop = 'error';
+
+statement ok
+SET typed_fallback = 'nobody';
+
+statement error
+SELECT typed_prob(body, 'fb') FROM found_rows;
+----
+there is no typed_ai secret with that name
+
+# A refused row goes to the backup, even in 'error' mode; the others stay with the first AI
+statement ok
+SET typed_fallback = 'm, od';
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+----
+ok
+
+query IT
+SELECT id, regexp_extract(typed_ask(body, '{"v": 1, "type": "yes_no", "question": "fb"}')::VARCHAR, '"model":"([^"]*)"', 1) FROM found_rows ORDER BY id;
+----
+1	luna-mock
+2	jev-mock-1.0
+3	luna-mock
+
+query III
+SELECT last_query_answered, last_query_skipped, last_query_by_backup FROM typed_usage();
+----
+3	0	1
+
+# A rerun reuses the backup's answer and does not pay for the refusal again
+query I
+SELECT count(typed_ask(body, '{"v": 1, "type": "yes_no", "question": "fb"}')) FROM found_rows;
+----
+3
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+4
+
+# Without the backup list, the refusal shows again: the backup's answer is never passed off as the first AI's
+statement ok
+SET typed_fallback = '';
+
+statement error
+SELECT typed_prob(body, 'fb') FROM found_rows WHERE id = 2;
+----
+refused
+
+# A service that is down: every row goes to the backup, and the query is not stopped
+statement ok
+CREATE SECRET off_a (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/fail500/v1/systemone');
+
+statement ok
+SET typed_max_retries = 0;
+
+statement ok
+SET typed_profile = 'off_a';
+
+statement ok
+SET typed_fallback = 'm';
+
+query II
+SELECT count(typed_prob('part ' || i, 'down?')), min(typed_prob('part ' || i, 'down?')) FROM range(200) r(i);
+----
+200	0.1
+
+# When every AI fails, 'error' mode says so
+statement ok
+CREATE SECRET off_b (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/fail500/v2/systemone');
+
+statement ok
+SET typed_fallback = 'off_b';
+
+statement error
+SELECT typed_prob('anything', 'both down?');
+----
+no AI answered a row, backups included
+
+# A wrong key is a mistake to fix, not a reason to use the backup
+statement ok
+CREATE SECRET off_key (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/fail401/v1/systemone');
+
+statement ok
+SET typed_profile = 'off_key';
+
+statement ok
+SET typed_fallback = 'm';
+
+statement error
+SELECT typed_prob('anything', 'bad key?');
+----
+the API key was rejected
+
+# ---- typed_log and the controls ----
+
+# The log tells the whole story of a row that went to a backup, with the service's own words
+statement ok
+SET typed_profile = 'off_a';
+
+statement ok
+SELECT typed_prob('log me', 'logged?');
+
+query IIIIIIIIII
+SELECT profile, backup_of, kind, question, rows, outcome, http_status, attempts, request_id, error FROM typed_log()
+WHERE query_id = (SELECT max(query_id) FROM typed_log()) ORDER BY log_id;
+----
+off_a	NULL	yes_no	logged?	1	failed	500	1	req_mock	{"error": "boom"}
+m	off_a	yes_no	logged?	1	answered	200	1	req_mock	NULL
+
+query I
+SELECT last_query_usd > 0 FROM typed_usage();
+----
+true
+
+# A budget for one query, inside the database's
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET typed_fallback = '';
+
+statement ok
+SET typed_on_stop = 'null';
+
+statement ok
+SET typed_query_budget_usd = 0.0003;
+
+query I
+SELECT count(p) < 500 FROM (SELECT typed_prob('part ' || i, 'capped') AS p FROM range(500) r(i));
+----
+true
+
+query II
+SELECT last_query_usd <= 0.0003, last_query_stop_reason FROM typed_usage();
+----
+true	this query's budget of $0.0003 reached (typed_query_budget_usd)
+
+query I
+SELECT count(*) FROM typed_log() WHERE outcome = 'stopped' AND question = 'capped' AND rows > 1 AND usd IS NULL;
+----
+1
+
+# The next query has its own budget
+query I
+SELECT typed_prob('another query', 'capped') IS NOT NULL;
+----
+true
+
+statement ok
+RESET typed_query_budget_usd;
+
+# The time limit really drops the request (the fake server takes 2 s)
+statement ok
+CREATE SECRET off_slow (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/slow/v1/systemone');
+
+statement ok
+SET typed_profile = 'off_slow';
+
+statement ok
+SET typed_timeout_s = 1;
+
+statement ok
+SET typed_max_retries = 1;
+
+statement ok
+SELECT typed_prob('hurry', 'slow?');
+
+# No reply came, but the service may bill it: both tries count against the budget, marked as our estimate
+query IIIII
+SELECT outcome, attempts, usd > 0, usd_is_estimate, seconds > last_try_seconds FROM typed_log() WHERE profile = 'off_slow';
+----
+failed	2	true	true	true
+
+query I
+SELECT last_query_usd > 0 FROM typed_usage();
+----
+true
+
+# What a reader needs to explain one request: a tag, counts per row, and rows that never went out
+statement ok
+SET typed_timeout_s = 30;
+
+statement ok
+SET typed_tag = 'visit-7';
+
+statement ok
+SET GLOBAL typed_max_input_chars = 20;
+
+statement ok
+SET typed_profile = 'm';
+
+query I
+SELECT count(typed_prob(x, 'tagged?')) FROM (VALUES ('short'), (repeat('long ', 10)), (repeat('longer ', 10))) t(x);
+----
+1
+
+query IIIIIII
+SELECT tag, outcome, rows, rows_answered, attempts, usd IS NULL, error FROM typed_log() WHERE question = 'tagged?' ORDER BY log_id;
+----
+visit-7	answered	1	1	1	false	NULL
+visit-7	skipped	2	0	0	true	input over typed_max_input_chars (20)
+
+statement ok
+SET GLOBAL typed_max_input_chars = 20000;
+
+statement ok
+SELECT count(typed_prob(x, 'tagged?')) FROM (VALUES ('short')) t(x);
+
+query I
+SELECT last_query_from_cache FROM typed_usage();
+----
+1
+
+# A rejected key: services repeat part of it, so the log keeps none of the reply. A stop always has its own line.
+statement ok
+SET typed_profile = 'off_key';
+
+statement error
+SELECT typed_prob('key test', 'keyed?');
+----
+the API key was rejected
+
+query II
+SELECT DISTINCT outcome, error FROM typed_log() WHERE profile = 'off_key' AND query_id = (SELECT max(query_id) FROM typed_log()) ORDER BY outcome;
+----
+failed	typed_ai: the API key was rejected (HTTP 401); check the secret for profile 'off_key'
+stopped	typed_ai: the API key was rejected (HTTP 401); check the secret for profile 'off_key'
+
+# Any other reply that repeats the key has it blanked out, in the error and in the log
+statement ok
+CREATE SECRET off_echo (TYPE typed_ai, PROVIDER 'jev', API_KEY 'secret-key-123', URL '${TYPED_AI_MOCK}/fail400/v1/systemone?token=hidden');
+
+statement ok
+SET typed_profile = 'off_echo';
+
+statement error
+SELECT typed_prob('echo test', 'echoed?');
+----
+bad request from Bearer [key]
+
+query II
+SELECT count(*) FILTER (error LIKE '%[key]%') > 0, count(*) FILTER (error LIKE '%secret-key%' OR error LIKE '%hidden%') FROM typed_log() WHERE profile = 'off_echo';
+----
+true	0
+
+# The question can stay out of the log
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET GLOBAL typed_log_question = 'hash';
+
+statement ok
+SELECT typed_prob('private one', 'is Ana ill?');
+
+query I
+SELECT question = md5('is Ana ill?') FROM typed_log() ORDER BY log_id DESC LIMIT 1;
+----
+true
+
+statement error
+SET GLOBAL typed_log_question = 'some';
+----
+must be 'full', 'hash' or 'off'
+
+statement ok
+SET GLOBAL typed_log_question = 'full';
+
+statement ok
+RESET typed_tag;
+
+# A service that keeps failing: the log says when it was paused and when it came back
+statement ok
+CREATE SECRET off_flips (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/flips/v1/systemone');
+
+statement ok
+SET typed_profile = 'off_flips';
+
+statement ok
+SET typed_fail_after = 1;
+
+statement ok
+SET typed_max_retries = 0;
+
+statement ok
+SELECT typed_prob(x, 'up?') FROM (VALUES ('downtime')) t(x);
+
+statement ok
+SELECT typed_prob(x, 'up?') FROM (VALUES ('fine')) t(x);
+
+query I
+SELECT outcome FROM typed_log() WHERE profile = 'off_flips' ORDER BY log_id;
+----
+failed
+paused
+answered
+resumed
+
+statement ok
+RESET typed_fail_after;
+
+statement ok
+SET GLOBAL typed_log_rows = 0;
+
+statement ok
+SELECT typed_prob('no log please', 'x');
+
+query I
+SELECT count(*) FROM typed_log();
+----
+0
+
+# ---- photos for the writing functions ----
+
+statement ok
+SET GLOBAL typed_log_rows = 1000;
+
+statement ok
+RESET typed_timeout_s;
+
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET typed_on_stop = 'row';
+
+# The photo reaches the model whether it is the whole input or one column of a row
+query II
+SELECT typed_text(png(640, 480, 'reply: soup 6.50'), 'read it').value,
+       typed_fill({page: 3, photo: png(640, 480, 'reply: {"price": 6.5} ')}, 'read it', {price: 'DOUBLE'}).error;
+----
+soup 6.50	the model did not write the fields as JSON (does this server support json_schema?) (it wrote: {"price": 6.5} "})
+
+query II
+SELECT r.value.price, r.sure.price FROM (SELECT typed_fill_sure(png(640, 480, 'reply: {"price": 6.5}'), 'read it', {price: 'DOUBLE'}) AS r);
+----
+6.5	0.8
+
+# A photo the service cannot read fails only its row
+query II
+SELECT typed_text(png(640, 480, 'badimage'), 'read it').error LIKE '%image_parse_error%', typed_text(png(640, 480, 'reply: fine'), 'read it').value;
+----
+true	fine
+
+# ---- typed_compare ----
+
+statement ok
+CREATE TABLE tests AS SELECT * FROM (VALUES ('the lid is broken', true), ('all broken', true), ('works well', false), ('broken? no!', false)) t(input, answer);
+
+# Works whatever typed_on_stop is, here 'row'
+query IIIIII
+FROM typed_compare(tests, ['is it damaged?', 'does it need fixing?']);
+----
+does it need fixing?	4	3	1	0	0
+is it damaged?	4	3	1	0	0
+
+query IIIIII
+FROM typed_compare('tests', ['is it damaged?'], sure_at := 0.95);
+----
+is it damaged?	4	0	0	4	0
+
+statement ok
+CREATE TABLE shelf_tests AS SELECT * FROM (VALUES ('a box of food', 'food'), ('some tools', 'tools'), ('a hat', 'other')) t(input, answer);
+
+query IIIIII
+FROM typed_compare(shelf_tests, ['which shelf?'], options := ['tools', 'food', 'other']);
+----
+which shelf?	3	2	1	0	0
+
+# A refused row is counted, not hidden and not fatal
+statement ok
+SET typed_profile = 'od';
+
+statement ok
+SET typed_on_stop = 'error';
+
+statement ok
+CREATE VIEW refused_tests AS SELECT 'forbidden' AS input, true AS answer;
+
+query IIIIII
+FROM typed_compare(refused_tests, ['any?']);
+----
+any?	1	0	0	0	1
+
+# Only answers it can compare
+statement ok
+CREATE TABLE bad_tests AS SELECT * FROM (VALUES ('all broken', 'yes'), ('works well', 'dunno')) t(input, answer);
+
+statement error
+FROM typed_compare(bad_tests, ['is it damaged?']);
+----
+every row needs a right answer that is true or false; one is dunno
+
+statement ok
+UPDATE bad_tests SET answer = 'no' WHERE answer = 'dunno';
+
+statement ok
+ALTER TABLE bad_tests ADD COLUMN wording VARCHAR;
+
+statement ok
+SET typed_profile = 'm';
+
+query IIIIII
+FROM typed_compare(bad_tests, ['is it damaged?']);
+----
+is it damaged?	2	2	0	0	0
+
+# ---- nothing private or broken in the log, nothing paid twice ----
+
+statement ok
+SET typed_on_stop = 'row';
+
+statement ok
+SET typed_max_retries = 0;
+
+# Letters are never cut in half, which DuckDB refuses to show, for this connection or any other
+statement ok
+CREATE SECRET off_accents (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/accents/v1/systemone');
+
+query I
+SELECT typed_fill('reply: {"n": "aa' || repeat('é', 160) || '"}', 'x', {n: 'INTEGER'}).error LIKE '%it wrote: {"n": "aaéé%';
+----
+true
+
+statement ok
+SET typed_profile = 'off_accents';
+
+query I
+SELECT typed_prob('x', 'accents?').error LIKE '%aéé%';
+----
+true
+
+query II
+SELECT (SELECT count(*) > 0 FROM typed_log() WHERE error LIKE 'aéé%'), last_error LIKE '%aéé%' FROM typed_usage();
+----
+true	true
+
+# A 200 reply that repeats the key
+statement ok
+CREATE SECRET off_echo200 (TYPE typed_ai, PROVIDER 'jev', API_KEY 'secret-key-456', URL '${TYPED_AI_MOCK}/echo200/v1/systemone');
+
+statement ok
+SET typed_profile = 'off_echo200';
+
+statement error
+SELECT typed_prob('x', 'echo?');
+----
+Jev returned no answers
+
+# The reply is cut in the middle of the key: no part of it may stay
+query I
+SELECT count(*) FROM typed_log() WHERE error LIKE '%secret%';
+----
+0
+
+# What the model wrote may repeat the row: the caller sees it, the log does not
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET typed_on_stop = 'error';
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+statement error
+SELECT typed_fill('reply: {"phone": "Ana 0100"}', 'x', {phone: 'INTEGER'});
+----
+it wrote: {"phone": "Ana 0100"}
+
+query I
+SELECT count(*) FROM typed_log() WHERE error LIKE '%secret-key%' OR error LIKE '%Ana 0100%';
+----
+0
+
+# DuckDB runs a failed call with fixed values again: that must not be a second request
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+1
+
+# The other rows can still be saved from the error
+query II
+SELECT x, TRY(typed_fill(x, 'x', {n: 'INTEGER'})).n FROM (VALUES ('reply: {"n": 1}'), ('reply: {"n": "one"}'), ('reply: {"n": 3}')) t(x) ORDER BY x DESC;
+----
+reply: {"n": 3}	3
+reply: {"n": 1}	1
+reply: {"n": "one"}	NULL
+
+statement ok
+SET typed_on_stop = 'row';
+
+# A number that would have to change to fit does not fit
+query IIII
+SELECT x, f.value.a, f.value.b, f.value.c FROM (SELECT x, typed_fill(x, 'x', {a: 'INTEGER', b: 'DECIMAL(10,2)', c: 'HUGEINT'}) AS f FROM (VALUES
+  ('1 reply: {"a": "2", "b": 12.340, "c": 12345678901234567890123}'), ('2 reply: {"a": "2.5", "b": 1, "c": 1}'),
+  ('3 reply: {"a": 2, "b": 12.345, "c": 1}'), ('4 reply: {"a": 1e3, "b": 125e-1, "c": 1}')) t(x)) ORDER BY x;
+----
+1 reply: {"a": "2", "b": 12.340, "c": 12345678901234567890123}	2	12.34	12345678901234567890123
+2 reply: {"a": "2.5", "b": 1, "c": 1}	NULL	NULL	NULL
+3 reply: {"a": 2, "b": 12.345, "c": 1}	NULL	NULL	NULL
+4 reply: {"a": 1e3, "b": 125e-1, "c": 1}	1000	12.50	1
+
+# A judge that cannot see the photo is refused before the writer is paid
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+statement ok
+SET typed_profile = 'w';
+
+query I
+SELECT typed_fill_sure(png(640, 480, 'reply: {"n": 1}'), 'blind?', {n: 'INTEGER'}).error LIKE '%cannot read photos%';
+----
+true
+
+# A repeated option too
+statement error
+SELECT typed_pick_sure('x', 'which?', ['a', 'a', 'b']);
+----
+got the option 'a' twice
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+0
+
+# The check adds words of its own; the limit is about the row. Checks are not rows in the counts.
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET GLOBAL typed_max_input_chars = 20;
+
+query I
+SELECT typed_fill_sure(x, 'limits', {n: 'INTEGER'}).error FROM (VALUES ('reply: {"n": 1}')) t(x);
+----
+NULL
+
+query II
+SELECT last_query_rows_sent, last_query_answered FROM typed_usage();
+----
+1	1
+
+statement ok
+SET GLOBAL typed_max_input_chars = 20000;
+
+# A server that does not say what it used is not free
+statement ok
+CREATE SECRET off_nousage (TYPE typed_ai, PROVIDER 'openai', MODEL 'writer', URL '${TYPED_AI_MOCK}/nousage/v1/chat/completions',
+  USD_PER_MTOK_IN 1, USD_PER_MTOK_OUT 10);
+
+statement ok
+SET typed_text_profile = 'off_nousage';
+
+statement ok
+SELECT typed_text('reply: hi', 'x');
+
+query II
+SELECT usd > 0, usd_is_estimate FROM typed_log() ORDER BY log_id DESC LIMIT 1;
+----
+true	true
+
+# A backup's saved answer is kept for the pair, so the first AI is not asked again and again
+statement ok
+SELECT typed_prob(x, 'pair?') FROM (VALUES ('forbidden')) t(x);
+
+statement ok
+SET typed_profile = 'od';
+
+statement ok
+SET typed_fallback = 'm';
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+statement ok
+SELECT typed_prob(x, 'pair?') FROM (VALUES ('forbidden')) t(x);
+
+statement ok
+SELECT typed_prob(x, 'pair?') FROM (VALUES ('forbidden')) t(x);
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+1
+
+# ---- typed_fill_agreed ----
+
+statement ok
+SET typed_fallback = '';
+
+statement ok
+SET typed_text_profile = 'w';
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+# 1 agrees at once, whatever the order, case and spaces. 2 needs a third reading, which finds the lost line again.
+# 3 never agrees and gives the fullest. 4 has one bad reading, and two good ones. 5 fails its first reading.
+query IIIII
+SELECT i, len(r.value.l), r.agreed, r.readings, r.error FROM (SELECT i, typed_fill_agreed(x, 'list all', {l: 'STRUCT(item VARCHAR, price DOUBLE)[]'}) AS r FROM (VALUES
+  (1, '{"l": [{"item": "Plum Cake", "price": 3}, {"item": "Tea", "price": 2}]}||{"l": [{"item": "tea", "price": 2.0}, {"item": "plum  cake.", "price": 3}]}'),
+  (2, '{"l": [{"item": "Tea", "price": 2}, {"item": "Soup", "price": 6}]}||{"l": [{"item": "Tea", "price": 2}]}||{"l": [{"item": "Tea", "price": 2}, {"item": "Soup", "price": 6}]}'),
+  (3, '{"l": []}||{"l": [{"item": "Tea", "price": 2}]}||{"l": [{"item": "Tea", "price": 3}]}'),
+  (4, '{"l": [{"item": "6.50", "price": null}]}||oops||{"l": [{"item": "6.50", "price": null}]}'),
+  (5, 'oops||{"l": []}||{"l": []}')) t(i, x)) ORDER BY i;
+----
+1	2	true	2	NULL
+2	2	true	3	NULL
+3	1	false	3	NULL
+4	1	true	2	NULL
+5	NULL	NULL	NULL	the model did not write the fields as JSON (does this server support json_schema?) (it wrote: oops)
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+12
+
+# Rows are counted once, however often they are read
+query II
+SELECT last_query_rows_sent, last_query_answered FROM typed_usage();
+----
+5	4
+
+# A dry run prices three readings
+statement ok
+SET typed_dry_run = true;
+
+statement ok
+CREATE TABLE dry AS SELECT 0 AS step, dry_run_usd AS usd FROM typed_usage();
+
+statement ok
+SELECT typed_fill(x, 'dry', {n: 'INTEGER'}) FROM (VALUES ('row')) t(x);
+
+statement ok
+INSERT INTO dry SELECT 1, dry_run_usd FROM typed_usage();
+
+statement ok
+SELECT typed_fill_agreed(x, 'dry', {n: 'INTEGER'}) FROM (VALUES ('row')) t(x);
+
+statement ok
+INSERT INTO dry SELECT 2, dry_run_usd FROM typed_usage();
+
+query I
+SELECT round((max(usd) FILTER (step = 2) - max(usd) FILTER (step = 1)) / (max(usd) FILTER (step = 1) - max(usd) FILTER (step = 0)), 3) FROM dry;
+----
+3.0
+
+statement ok
+SET typed_dry_run = false;
+
+# ---- second review ----
+
+# TRY: the rows it runs again count once against the cap, and a broken setup is not asked for every row
+statement ok
+SET typed_on_stop = 'error';
+
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET GLOBAL typed_max_rows = 1000;
+
+query I
+SELECT count(TRY(typed_fill('reply: {"n": ' || CASE WHEN i = 300 THEN '"bad"' ELSE i::VARCHAR END || '}', 'capped once', {n: 'INTEGER'}))) FROM range(600) r(i);
+----
+599
+
+statement ok
+SET typed_profile = 'off_key';
+
+statement ok
+SET typed_fail_after = 3;
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+query I
+SELECT count(TRY(typed_prob('row ' || i, 'no key'))) FROM range(100) r(i);
+----
+0
+
+query I
+SELECT content::INTEGER <= 10 FROM read_text('${TYPED_AI_MOCK}/count');
+----
+true
+
+# A judge that cannot see the photo is passed over for one that can, and only that one is asked
+statement ok
+SET typed_on_stop = 'row';
+
+statement ok
+SET typed_profile = 'w';
+
+statement ok
+SET typed_fallback = 'm';
+
+query II
+SELECT r.sure.n, r.error FROM (SELECT typed_fill_sure(png(640, 480, 'reply: {"n": 1}'), 'seeing judge', {n: 'INTEGER'}) AS r);
+----
+0.8	NULL
+
+query I
+SELECT string_agg(DISTINCT profile || ' ' || kind, ', ' ORDER BY profile || ' ' || kind) FROM typed_log() WHERE query_id = (SELECT max(query_id) FROM typed_log());
+----
+m yes_no, w fill
+
+statement ok
+SET typed_fallback = '';
+
+statement ok
+SET typed_profile = 'm';
+
+# Every digit counts
+query IIII
+SELECT x, f.value.a, f.value.b, f.value.c FROM (SELECT x, typed_fill(x, 'digits', {a: 'DECIMAL(20,2)', b: 'BIGINT', c: 'VARCHAR'}) AS f FROM (VALUES
+  ('1 reply: {"a": 98765432109876543.21, "b": 98765432109876543.0, "c": 2.50}'), ('2 reply: {"a": "2.50\n", "b": "0e-5", "c": 1e3}'),
+  ('3 reply: {"a": 10.0e-1, "b": 100e-1, "c": -0.0}'), ('4 reply: {"a": 1.005, "b": 1, "c": "x"}')) t(x)) ORDER BY x;
+----
+1 reply: {"a": 98765432109876543.21, "b": 98765432109876543.0, "c": 2.50}	98765432109876543.21	98765432109876543	2.50
+2 reply: {"a": "2.50\n", "b": "0e-5", "c": 1e3}	2.50	0	1e3
+3 reply: {"a": 10.0e-1, "b": 100e-1, "c": -0.0}	1.00	10	-0.0
+4 reply: {"a": 1.005, "b": 1, "c": "x"}	NULL	NULL	NULL
+
+# A refused row is not paid for twice in one query
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+query I
+SELECT typed_fill('reply: {"n": "once"}', 'x', {n: 'INTEGER'}).error IS NOT NULL;
+----
+true
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+1
+
+# A wording given twice counts once, and a bad answer far down the table stops it before any request
+query IIIIII
+FROM typed_compare(tests, ['is it damaged?', 'is it damaged?']);
+----
+is it damaged?	4	3	1	0	0
+
+statement ok
+CREATE TABLE late_tests AS SELECT 'row ' || i AS input, CASE WHEN i = 5000 THEN 'dunno' ELSE 'true' END AS answer FROM range(5001) r(i);
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+statement error
+FROM typed_compare(late_tests, ['late?']);
+----
+one is dunno
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+0
+
+# ---- last review ----
+
+# What counts as the same reading
+query II
+SELECT i, typed_fill_agreed(x, 'same?', {v: 'VARCHAR'}).agreed FROM (VALUES
+  (1, '{"v": "-5.00"}||{"v": "5.00"}||{"v": "50.0"}'), (2, '{"v": "$.5"}||{"v": "$5"}||{"v": "5"}'),
+  (3, '{"v": "rooms 1, 2"}||{"v": "rooms 12"}||{"v": "rooms 1 2"}'), (4, '{"v": "+"}||{"v": "-"}||{"v": "*"}'),
+  (5, '{"v": "Bob’s Pie!"}||{"v": "bob''s  pie"}'), (6, '{"v": "Set 2  $5.00"}||{"v": "set 2 $5.00"}'),
+  (7, '{"v": "٣.٥"}||{"v": "٣٥"}||{"v": "x"}'), (8, '{"v": "-½"}||{"v": "½"}||{"v": "x"}'),
+  (9, '{"v": "C++"}||{"v": "C"}||{"v": "x"}'), (10, '{"v": "Crème, brûlée"}||{"v": "crème brûlée"}')) t(i, x) ORDER BY i;
+----
+1	false
+2	false
+3	false
+4	false
+5	true
+6	true
+7	false
+8	false
+9	false
+10	true
+
+# The row cap holds back new rows, not the second reading of the rows it let through
+statement ok
+SET GLOBAL typed_max_rows = 2;
+
+query III
+SELECT count(*), count(*) FILTER (r.agreed), count(*) FILTER (r.error LIKE '%row cap%') FROM (SELECT typed_fill_agreed('reply: {"n": ' || i || '}', 'capped twice', {n: 'INTEGER'}) AS r FROM range(5) t(i));
+----
+5	2	3
+
+statement ok
+SET GLOBAL typed_max_rows = 100000;
+
+# 'error' mode: one bad extra reading is outvoted, two are an error
+statement ok
+SET typed_on_stop = 'error';
+
+query II
+SELECT r.agreed, r.readings FROM (SELECT typed_fill_agreed(x, 'strict', {n: 'INTEGER'}) AS r FROM (VALUES ('{"n": 1}||oops||{"n": 1}')) t(x));
+----
+true	2
+
+statement error
+SELECT typed_fill_agreed(x, 'strict', {n: 'INTEGER'}) FROM (VALUES ('{"n": 2}||oops||oops')) t(x);
+----
+could not finish reading a row again
+
+# An answer that happens to hold the key's text comes back whole
+statement ok
+CREATE SECRET plain (TYPE typed_ai, PROVIDER 'openai', MODEL 'writer', API_KEY 'lm-studio', URL '${TYPED_AI_MOCK}/openai/v1/chat/completions',
+  USD_PER_MTOK_IN 0, USD_PER_MTOK_OUT 0);
+
+statement ok
+SET typed_text_profile = 'plain';
+
+query I
+SELECT typed_text('reply: we run lm-studio at home', 'say it');
+----
+we run lm-studio at home
+
+# With a backup too, a refused row is asked once by each AI: DuckDB works a fixed value out more than once
+statement ok
+SET typed_on_stop = 'row';
+
+statement ok
+SET typed_profile = 'od';
+
+statement ok
+SET typed_fallback = 'g';
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+query I
+SELECT typed_prob('forbidden', 'both refuse?').error LIKE '%refused%';
+----
+true
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+2
+
+# ---- typed_second_profile: two different AIs must agree ----
+
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET typed_fallback = '';
+
+statement ok
+SET typed_text_profile = 'w';
+
+statement ok
+CREATE SECRET w2 (TYPE typed_ai, PROVIDER 'openai', MODEL 'writer-2', URL '${TYPED_AI_MOCK}/openai/v1/chat/completions',
+  USD_PER_MTOK_IN 0, USD_PER_MTOK_OUT 0);
+
+statement ok
+CREATE SECRET w_twin (TYPE typed_ai, PROVIDER 'openai', MODEL 'maker/Writer', URL '${TYPED_AI_MOCK}/openai/v1/chat/completions?x=1',
+  USD_PER_MTOK_IN 0, USD_PER_MTOK_OUT 0);
+
+statement ok
+CREATE SECRET w_down (TYPE typed_ai, PROVIDER 'openai', MODEL 'writer', URL '${TYPED_AI_MOCK}/fail500/v1/chat/completions',
+  USD_PER_MTOK_IN 0, USD_PER_MTOK_OUT 0);
+
+statement ok
+SET typed_max_retries = 0;
+
+statement ok
+SET typed_second_profile = 'w2';
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+# 1: both agree. 2: the first AI only repeats itself, which does not count. 3: its other reading matches the second AI.
+# 4: the second AI gave nothing, so a third reading could prove nothing and is not paid for.
+query IIIII
+SELECT i, r.value.n, r.agreed, r.readings, r.error IS NULL FROM (SELECT i, typed_fill_agreed(x, 'two AIs', {n: 'INTEGER'}) AS r FROM (VALUES
+  (1, '{"n": 1}||{"n": 1}'), (2, '{"n": 5}||{"n": 6}||{"n": 5}'), (3, '{"n": 7}||{"n": 8}||{"n": 8}'),
+  (4, '{"n": 9}||oops||{"n": 9}')) t(i, x)) ORDER BY i;
+----
+1	1	true	2	true
+2	5	false	3	true
+3	8	true	3	true
+4	9	false	1	false
+
+query II
+SELECT profile, sum(rows) FROM typed_log() WHERE question LIKE '%two AIs%' GROUP BY profile ORDER BY profile;
+----
+w	6
+w2	4
+
+# A dry run with a saved first reading still prices the other two, and gives no verdict
+statement ok
+SET typed_on_stop = 'error';
+
+statement ok
+CREATE SECRET w_paid (TYPE typed_ai, PROVIDER 'openai', MODEL 'writer-3', URL '${TYPED_AI_MOCK}/openai/v1/chat/completions',
+  USD_PER_MTOK_IN 1, USD_PER_MTOK_OUT 1);
+
+statement ok
+CREATE SECRET w_paid2 (TYPE typed_ai, PROVIDER 'openai', MODEL 'writer-4', URL '${TYPED_AI_MOCK}/openai/v1/chat/completions',
+  USD_PER_MTOK_IN 1, USD_PER_MTOK_OUT 1);
+
+statement ok
+SET typed_text_profile = 'w_paid';
+
+statement ok
+SET typed_second_profile = 'w_paid2';
+
+statement ok
+SELECT typed_fill(x, 'half dry', {n: 'INTEGER'}) FROM (VALUES ('{"n": 1}')) t(x);
+
+statement ok
+SET typed_dry_run = true;
+
+statement ok
+CREATE TABLE half AS SELECT 0 AS step, dry_run_usd AS usd FROM typed_usage();
+
+query I
+SELECT typed_fill_agreed(x, 'half dry', {n: 'INTEGER'}) FROM (VALUES ('{"n": 1}')) t(x);
+----
+NULL
+
+statement ok
+INSERT INTO half SELECT 1, dry_run_usd FROM typed_usage();
+
+statement ok
+SELECT typed_fill_agreed(x, 'half dry', {n: 'INTEGER'}) FROM (VALUES ('{"n": 2}')) t(x);
+
+statement ok
+INSERT INTO half SELECT 2, dry_run_usd FROM typed_usage();
+
+query I
+SELECT round((max(usd) FILTER (step = 2) - max(usd) FILTER (step = 1)) / (max(usd) FILTER (step = 1) - max(usd) FILTER (step = 0)), 1) FROM half;
+----
+1.5
+
+statement ok
+SET typed_dry_run = false;
+
+statement ok
+SET typed_on_stop = 'row';
+
+statement ok
+SET typed_text_profile = 'w';
+
+statement ok
+SET typed_second_profile = 'nosuch';
+
+statement error
+SELECT typed_fill_agreed('{"n": 1}', 'nobody', {n: 'INTEGER'});
+----
+typed_second_profile is 'nosuch'
+
+# The same model under another name or address is not a second AI, and a decision model cannot write
+statement ok
+SET typed_second_profile = 'w_twin';
+
+statement error
+SELECT typed_fill_agreed('{"n": 1}', 'twin', {n: 'INTEGER'});
+----
+is the same AI as 'w'
+
+statement ok
+SET typed_second_profile = 'm';
+
+statement error
+SELECT typed_fill_agreed('{"n": 1}', 'judge', {n: 'INTEGER'});
+----
+SET typed_second_profile to a profile that uses one
+
+# The second AI never stands in for the first: they would be one AI
+statement ok
+SET typed_second_profile = 'w2';
+
+statement ok
+SET typed_text_profile = 'w_down';
+
+statement ok
+SET typed_fallback = 'w2';
+
+query I
+SELECT typed_fill('{"n": 1}', 'stand in', {n: 'INTEGER'}).value.n;
+----
+1
+
+query II
+SELECT r.agreed, r.error IS NULL FROM (SELECT typed_fill_agreed('{"n": 1}', 'stand in', {n: 'INTEGER'}) AS r);
+----
+NULL	false
+
+statement ok
+SET typed_second_profile = '';
+
+statement ok
+SET typed_fallback = '';
+
+# ---- several questions about one row ----
+
+statement ok
+CREATE OR REPLACE SECRET m (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/jev/v1/systemone');
+
+statement ok
+SET typed_profile = 'm';
+
+statement ok
+SET typed_text_profile = 'w';
+
+statement ok
+SET VARIABLE ask = '{"v": 1, "questions": {"bad": {"type": "yes_no", "question": "is it broken?"}, "kind": {"type": "pick", "question": "which?", "options": ["lamp", "chair"]}, "loud": {"type": "score", "question": "how loud?", "levels": ["calm", "loud"]}}}';
+
+# One field of a named answer; the json extension is not loaded here
+statement ok
+CREATE MACRO part(a, name, field) AS regexp_extract(a::VARCHAR, '"' || name || '":\{"type":"[a-z_]*"[^{]*?"' || field || '":"?([^,"}]*)', 1);
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+# The answers come back under their names, and the photo goes out once in one request
+query IIII
+SELECT part(a, 'bad', 'probability'), part(a, 'kind', 'choice'), part(a, 'loud', 'score'), a::VARCHAR LIKE '{"bad":{%,"kind":{%,"loud":{%"error":null}}' FROM (SELECT
+  typed_ask({photo: png(640, 480, 'broken chair!'), id: 1}, getvariable('ask')) AS a);
+----
+0.9	chair	1.0	true
+
+query II
+SELECT (SELECT content FROM read_text('${TYPED_AI_MOCK}/count')), (SELECT content FROM read_text('${TYPED_AI_MOCK}/photos'));
+----
+1	1
+
+# Several rows, with several questions each, still share a request
+query III
+SELECT x, part(a, 'bad', 'probability'), part(a, 'kind', 'choice') FROM (SELECT x, typed_ask(x, getvariable('ask')) AS a FROM (VALUES ('broken lamp'), ('old chair')) t(x)) ORDER BY x;
+----
+broken lamp	0.9	lamp
+old chair	0.1	chair
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+2
+
+# A refused row fails all its questions at once: each has its error and no odds, and the row beside it is answered
+query IIII
+SELECT x, part(a, 'bad', 'probability'), a::VARCHAR LIKE '%"bad":{"type":"yes_no","error":"%typed_long_rows%', a::VARCHAR LIKE '%"loud":{"type":"score","error":"%max_tokens_exceeded%' FROM (SELECT x, typed_ask(x, getvariable('ask')) AS a FROM (VALUES ('toolong lamp'), ('broken')) t(x)) ORDER BY x;
+----
+broken	0.9	false	false
+toolong lamp	(empty)	true	true
+
+# together, then each row, then each of the refused row's questions
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+8
+
+# Questions that are too much together are asked one by one, and each answer stays with its row and name
+query IIII
+SELECT x, part(a, 'bad', 'probability'), part(a, 'kind', 'choice'), part(a, 'loud', 'score') FROM (SELECT x, typed_ask(x, getvariable('ask')) AS a FROM (VALUES ('crowded: broken lamp'), ('crowded: old chair!'), ('plain lamp!')) t(x)) ORDER BY x;
+----
+crowded: broken lamp	0.9	lamp	0.0
+crowded: old chair!	0.1	chair	1.0
+plain lamp!	0.1	lamp	1.0
+
+# A row over the input limit is one log line, however many questions it had
+statement ok
+SELECT typed_ask(repeat('w', 200000), getvariable('ask'));
+
+query II
+SELECT rows, count(*) FROM typed_log() WHERE outcome = 'skipped' AND question LIKE 'is it broken?%' GROUP BY rows;
+----
+3	1
+
+# A backup gets every question the first AI refused
+statement ok
+SET typed_fallback = 'g';
+
+query II
+SELECT part(a, 'bad', 'probability'), part(a, 'kind', 'choice') FROM (SELECT typed_ask('toolong broken chair', getvariable('ask')) AS a);
+----
+0.9	chair
+
+statement ok
+RESET typed_fallback;
+
+# Each question counts towards the row limit
+statement ok
+SET typed_max_rows = 2;
+
+statement ok
+SET typed_on_stop = 'error';
+
+statement error
+SELECT typed_ask('three questions', getvariable('ask'));
+----
+typed_max_rows
+
+statement ok
+SET typed_on_stop = 'row';
+
+statement ok
+SET typed_max_rows = 100000;
+
+# A provider that takes one question at a time gets one request for each
+statement ok
+SET typed_profile = 'g';
+
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+query II
+SELECT part(a, 'bad', 'probability'), part(a, 'kind', 'choice') FROM (SELECT typed_ask('broken chair', getvariable('ask')) AS a);
+----
+0.9	chair
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+3
+
+statement ok
+SET typed_profile = 'm';
+
+# typed_fill_sure's two questions about a field share one request, and the photo goes out once for each AI
+statement ok
+SELECT content FROM read_text('${TYPED_AI_MOCK}/reset');
+
+query II
+SELECT r.value.price, r.sure.price FROM (SELECT typed_fill_sure(png(640, 480, 'reply: {"price": 7.5}'), 'read it once', {price: 'DOUBLE'}) AS r);
+----
+7.5	0.8
+
+query I
+SELECT content FROM read_text('${TYPED_AI_MOCK}/count');
+----
+2
+
+# A row's further questions are priced without the row
+query I
+SELECT typed_ask(repeat('x', 8000), '{"v": 1, "type": "yes_no", "question": "warm up"}') IS NOT NULL;
+----
+true
+
+statement ok
+SET typed_dry_run = true;
+
+statement ok
+CREATE TABLE prices AS SELECT 0 AS step, dry_run_usd AS usd FROM typed_usage();
+
+statement ok
+SELECT typed_ask(repeat('y', 8000), '{"v": 1, "type": "yes_no", "question": "one"}');
+
+statement ok
+INSERT INTO prices SELECT 1, dry_run_usd FROM typed_usage();
+
+statement ok
+SELECT typed_ask(repeat('y', 8000), '{"v": 1, "questions": {"a": {"type": "yes_no", "question": "one"}, "b": {"type": "yes_no", "question": "two"}}}');
+
+statement ok
+INSERT INTO prices SELECT 2, dry_run_usd FROM typed_usage();
+
+query I
+SELECT (max(usd) FILTER (step = 2) - max(usd) FILTER (step = 1)) < 1.1 * (max(usd) FILTER (step = 1) - max(usd) FILTER (step = 0)) FROM prices;
+----
+true
+
+# ---- Jev's US address costs a tenth more ----
+
+statement ok
+CREATE SECRET far (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL 'https://api.typesafe.ai/v1/systemone');
+
+statement ok
+CREATE SECRET us (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL 'https://api.us.typesafe.ai/v1/systemone');
+
+statement ok
+CREATE OR REPLACE TABLE prices AS SELECT 0 AS step, dry_run_usd AS usd FROM typed_usage();
+
+statement ok
+SET typed_profile = 'far';
+
+statement ok
+SELECT typed_prob('priced only', 'q');
+
+statement ok
+INSERT INTO prices SELECT 1, dry_run_usd FROM typed_usage();
+
+statement ok
+SET typed_profile = 'us';
+
+statement ok
+SELECT typed_prob('priced only', 'q');
+
+statement ok
+INSERT INTO prices SELECT 2, dry_run_usd FROM typed_usage();
+
+query I
+SELECT round((max(usd) FILTER (step = 2) - max(usd) FILTER (step = 1)) / (max(usd) FILTER (step = 1) - max(usd) FILTER (step = 0)), 3) FROM prices;
+----
+1.1
+
+statement ok
+SET typed_dry_run = false;
+
+statement ok
+SET typed_profile = 'm';
+
+# ---- typed_long_rows: off until asked for, and only for a long row ----
+
+statement ok
+SET typed_max_input_chars = 100000;
+
+query II
+SELECT p.value, p.error LIKE '%SET typed_long_rows = true%' FROM (SELECT typed_prob('broken' || repeat('z', 40000), 'long?') AS p);
+----
+NULL	true
+
+statement ok
+SET typed_long_rows = true;
+
+query I
+SELECT typed_prob('broken' || repeat('z', 40000), 'long?').value;
+----
+0.9
+
+query I
+SELECT typed_prob('broken but short', 'long?').value;
+----
+0.9
+
+statement ok
+RESET typed_long_rows;
+
+# ---- typed_query_timeout_s: the whole query, retries included ----
+
+statement ok
+CREATE SECRET sleepy (TYPE typed_ai, PROVIDER 'jev', API_KEY 'k', URL '${TYPED_AI_MOCK}/slow/v1/systemone');
+
+statement ok
+SET typed_profile = 'sleepy';
+
+statement ok
+SET typed_query_timeout_s = 1;
+
+statement ok
+CREATE TABLE clock AS SELECT now()::TIMESTAMP AS began;
+
+query II
+SELECT count(p.value), any_value(p.error) FROM (SELECT typed_prob('slow row ' || i, 'in time?') AS p FROM range(50) r(i));
+----
+0	skipped: this query's time limit of 1 s reached (typed_query_timeout_s)
+
+# without the limit, the retries alone take longer than this
+query I
+SELECT now()::TIMESTAMP - began < INTERVAL 4 SECOND FROM clock;
+----
+true
+
+# Running out of time is not the service's fault: it is not paused, and the next query asks again
+query I
+SELECT breaker FROM typed_usage();
+----
+closed
+
+statement ok
+SET typed_on_stop = 'error';
+
+statement error
+SELECT typed_prob('one more slow row', 'in time?');
+----
+typed_query_timeout_s
+
+statement ok
+RESET typed_query_timeout_s;
+
+query I
+SELECT typed_prob('one more slow row', 'in time?');
+----
+0.1

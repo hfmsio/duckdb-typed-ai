@@ -14,7 +14,7 @@ constexpr idx_t TOKENS_PER_PHOTO = 1200;
 //! Text alone is a string. With photos: one user message holding the row's text and each named photo.
 yyjson_mut_val *InputValue(JsonWriter &w, const Item &item) {
 	if (item.photos.empty()) {
-		return w.Str(item.input);
+		return w.Str(item.Input());
 	}
 	auto content = yyjson_mut_arr(w.doc);
 	auto add_text = [&](const string &text) {
@@ -23,9 +23,9 @@ yyjson_mut_val *InputValue(JsonWriter &w, const Item &item) {
 		yyjson_mut_obj_add(part, w.Str("text"), w.Str(text));
 		yyjson_mut_arr_append(content, part);
 	};
-	bool only_photo = item.photos.size() == 1 && item.input == item.photos[0].ref;
+	bool only_photo = item.photos.size() == 1 && item.Input() == item.photos[0].ref;
 	if (!only_photo) {
-		add_text(item.input);
+		add_text(item.Input());
 	}
 	for (auto &photo : item.photos) {
 		if (!only_photo) {
@@ -138,7 +138,7 @@ public:
 		answer.model = GetString(root, "model");
 		auto a = yyjson_arr_get_first(Field(root, "answers"));
 		if (!a) {
-			throw InvalidInputException("typed_ai: OpenAI returned no answer: %s", body.substr(0, 300));
+			throw InvalidInputException("typed_ai: OpenAI returned no answer: %s", Clip(body, 300));
 		}
 		if (GetString(a, "type") == "refusal") {
 			answer.error = "refused: OpenAI refused to answer this row";
@@ -171,7 +171,7 @@ public:
 			}
 		}
 		if (answer.value < 0 || (q.kind == Kind::PICK && answer.choice.empty())) {
-			throw InvalidInputException("typed_ai: OpenAI sent an answer without a value: %s", body.substr(0, 300));
+			throw InvalidInputException("typed_ai: OpenAI sent an answer without a value: %s", Clip(body, 300));
 		}
 		return {answer};
 	}

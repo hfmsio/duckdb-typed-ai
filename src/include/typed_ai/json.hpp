@@ -11,7 +11,8 @@ using namespace duckdb_yyjson; // NOLINT
 
 //! Owns a parsed JSON document and frees it when it goes out of scope.
 struct JsonDoc {
-	explicit JsonDoc(const string &text);
+	//! `exact_numbers`: keeps every number as the text it came in; a double would drop digits.
+	explicit JsonDoc(const string &text, bool exact_numbers = false);
 	~JsonDoc();
 	JsonDoc(const JsonDoc &) = delete;
 	JsonDoc &operator=(const JsonDoc &) = delete;
@@ -43,6 +44,10 @@ yyjson_mut_val *ValueToJson(JsonWriter &w, const Value &value, vector<Photo> &ph
 
 //! The text a row is judged on: strings as they are, a photo as its ref, anything else as JSON.
 string InputText(const Value &value, vector<Photo> &photos);
+
+//! At most `max_bytes` of text from outside, cut between characters and with bad bytes replaced: DuckDB refuses to
+//! show text that is not valid UTF-8.
+string Clip(string text, idx_t max_bytes);
 
 // Small readers that return a fallback when the field is missing or has the wrong type.
 yyjson_val *Field(yyjson_val *obj, const char *key);

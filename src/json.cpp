@@ -2,11 +2,27 @@
 #include "typed_ai/json.hpp"
 #include "typed_ai/types.hpp"
 
+#include "utf8proc_wrapper.hpp"
+
 namespace duckdb {
 namespace typed_ai {
 
-JsonDoc::JsonDoc(const string &text) {
-	doc = yyjson_read(text.c_str(), text.size(), 0);
+JsonDoc::JsonDoc(const string &text, bool exact_numbers) {
+	doc = yyjson_read(text.c_str(), text.size(), exact_numbers ? YYJSON_READ_NUMBER_AS_RAW : 0);
+}
+
+string Clip(string text, idx_t max_bytes) {
+	if (text.size() > max_bytes) {
+		auto end = max_bytes;
+		while (end > 0 && (uint8_t(text[end]) & 0xC0) == 0x80) {
+			end--;
+		}
+		text.resize(end);
+	}
+	if (!text.empty() && !Utf8Proc::IsValid(text.data(), text.size())) {
+		Utf8Proc::MakeValid(&text[0], text.size());
+	}
+	return text;
 }
 
 JsonDoc::~JsonDoc() {
@@ -123,19 +139,43 @@ double GetNumber(yyjson_val *val, double fallback) {
 	return yyjson_is_num(val) ? yyjson_get_num(val) : fallback;
 }
 
+vector<idx_t> NumberInputs(const vector<Item> &items) {
+	vector<idx_t> numbers;
+	vector<idx_t> first; // the first item with each input
+	for (auto &item : items) {
+		idx_t n = 0;
+		while (n < first.size() && !items[first[n]].SameInput(item)) {
+			n++;
+		}
+		if (n == first.size()) {
+			first.push_back(numbers.size());
+		}
+		numbers.push_back(n);
+	}
+	return numbers;
+}
+
 string Question::Key() const {
 	string key = to_string(uint8_t(kind)) + '\x1f' + text + '\x1f';
 	for (auto &option : options) {
 		key += option + '\x1e';
 	}
-	return key + '\x1f' + criteria_json;
+	key += '\x1f' + criteria_json;
+	if (kind == Kind::FILL) {
+		key += '\x1f' + fields.ToString();
+	}
+	return reading > 0 ? key + '\x1f' + to_string(reading) : key;
+}
+
+const char *KindName(Kind kind) {
+	static const char *names[] = {"yes_no", "pick", "score", "box", "text", "fill"};
+	return names[uint8_t(kind)];
 }
 
 string Answer::ToJson(const Question &question) const {
 	JsonWriter w;
 	auto obj = yyjson_mut_obj(w.doc);
-	static const char *kind_names[] = {"yes_no", "pick", "score", "box"};
-	yyjson_mut_obj_add_str(w.doc, obj, "type", kind_names[uint8_t(question.kind)]);
+	yyjson_mut_obj_add_str(w.doc, obj, "type", KindName(question.kind));
 	if (!error.empty()) {
 		yyjson_mut_obj_add(obj, w.Str("error"), w.Str(error));
 		return w.Write(obj);
